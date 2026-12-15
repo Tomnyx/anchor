@@ -246,6 +246,16 @@ type ServiceMetadata = {
 				usernamePattern?: string;
 			}
 		};
+		feeSponsor?: {
+			[id: string]: SharedAnchorCallerCertificateRequirementMetadata & SharedAnchorMetadataSignedExtension & {
+				operations: {
+					/**
+					 * Publish the caller's signed blocks with a fee block paid by the sponsor
+					 */
+					sponsor: ServiceMetadataEndpoint;
+				};
+			}
+		};
 		assetMovement?: {
 			[id: string]: SharedAnchorMetadataLegalExtension & SharedAnchorMetadataSignedExtension & {
 				operations: {
@@ -424,6 +434,11 @@ type ServiceSearchCriteria<T extends Services> = {
 	 */
 	// eslint-disable-next-line @typescript-eslint/no-empty-object-type
 	'username': {};
+	/**
+	 * There are currently no additional filters for searching a fee sponsor
+	 */
+	// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+	'feeSponsor': {};
 	'cards': {
 		/* XXX:TODO */
 		workInProgress: true;
@@ -1741,6 +1756,9 @@ class Resolver {
 		'username': {
 			search: this.lookupUsernameServices.bind(this)
 		},
+		'feeSponsor': {
+			search: this.lookupFeeSponsorServices.bind(this)
+		},
 		'cards': {
 			// eslint-disable-next-line @typescript-eslint/no-unused-vars
 			search: async (_input: ValuizableObject | undefined, _criteria: ServiceSearchCriteria<'cards'>) => {
@@ -2385,6 +2403,39 @@ class Resolver {
 				retval[checkUsernameServiceID] = assertResolverLookupUsernameResult(checkUsernameService);
 			} catch (checkUsernameServiceError) {
 				this.#logger?.debug(`Resolver:${this.id}`, 'Error checking username service', checkUsernameServiceID, ':', checkUsernameServiceError, ' -- ignoring');
+			}
+		}
+
+		if (Object.keys(retval).length === 0) {
+			return(undefined);
+		}
+
+		return(retval);
+	}
+
+	private async lookupFeeSponsorServices(feeSponsorServices: ValuizableObject | undefined, _ignore_criteria: ServiceSearchCriteria<'feeSponsor'>): Promise<ResolverLookupServiceResults<'feeSponsor'> | undefined> {
+		if (feeSponsorServices === undefined) {
+			return(undefined);
+		}
+
+		const retval: ResolverLookupServiceResults<'feeSponsor'> = {};
+		for (const checkFeeSponsorServiceID in feeSponsorServices) {
+			try {
+				const checkFeeSponsorService = await isValidOperations(await feeSponsorServices[checkFeeSponsorServiceID]?.('object'));
+				if (!checkFeeSponsorService) {
+					continue;
+				}
+
+				/* An entry without the "sponsor" operation cannot be used */
+				const operations = await checkFeeSponsorService.operations('object');
+				if (operations.sponsor === undefined) {
+					continue;
+				}
+
+				// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+				retval[checkFeeSponsorServiceID] = checkFeeSponsorService as ResolverLookupServiceResults<'feeSponsor'>[string];
+			} catch (checkFeeSponsorServiceError) {
+				this.#logger?.debug(`Resolver:${this.id}`, 'Error checking fee sponsor service', checkFeeSponsorServiceID, ':', checkFeeSponsorServiceError, ' -- ignoring');
 			}
 		}
 

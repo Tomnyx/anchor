@@ -20,6 +20,7 @@ type CreateNodeAndClientResponse = {
 	fees: {
 		disable: () => void;
 		enable: () => void;
+		setAmount: (amount: bigint) => void;
 		addFeeFreeAccount: (account: InstanceType<typeof KeetaNetClient.lib.Account>) => void;
 	};
 	destroy: () => Promise<void>;
@@ -48,6 +49,7 @@ export async function createNodeAndClient(userAccount?: KeetaNetClientGenericAcc
 	 * Start out with fees disabled so we can initialize the network
 	 */
 	let feesEnabled = false;
+	let feeAmount = 1n;
 
 	const testNode = await createTestNode(TestRepAccountNode, {
 		/*
@@ -72,7 +74,7 @@ export async function createNodeAndClient(userAccount?: KeetaNetClientGenericAcc
 				}
 
 				return({
-					amount: 1n
+					amount: feeAmount
 				});
 			}
 		}
@@ -157,6 +159,9 @@ export async function createNodeAndClient(userAccount?: KeetaNetClientGenericAcc
 			},
 			enable: function() {
 				feesEnabled = true;
+			},
+			setAmount: function(amount) {
+				feeAmount = amount;
 			},
 			addFeeFreeAccount: function(account) {
 				feeFreeAccounts.add(account.publicKeyString.get());

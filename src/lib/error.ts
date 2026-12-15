@@ -33,6 +33,7 @@ async function getErrorClassMapping(): Promise<{ [key: string]: (input: unknown)
 	// Dynamically import errors to avoid circular dependencies. Import the errors.js modules, not common.js, so that bundlers can drop the rest of each common module.
 	const importPromises: { Errors: { [key: string]: DeserializableErrorClass }}[] = await Promise.all([
 		import('../services/kyc/errors.js'),
+		import('../services/fee-sponsor/errors.js'),
 		import('../services/fx/errors.js'),
 		import('../services/asset-movement/errors.js'),
 		import('../services/storage/errors.js'),
