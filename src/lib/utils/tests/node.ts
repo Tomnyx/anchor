@@ -1,5 +1,6 @@
 import { afterEach } from 'vitest';
 import * as KeetaNetClient from '@keetanetwork/keetanet-client';
+import type { TokenAddress } from '@keetanetwork/keetanet-client/lib/account.js';
 import { createTestNode } from '@keetanetwork/keetanet-node/dist/lib/utils/helper_testing.js';
 import * as KeetaNetNode from '@keetanetwork/keetanet-node/dist/client';
 import { assert } from 'typia';
@@ -21,13 +22,20 @@ type CreateNodeAndClientResponse = {
 		disable: () => void;
 		enable: () => void;
 		setAmount: (amount: bigint) => void;
+		/**
+		 * Ask the fee as these alternatives instead of `{ amount }`;
+		 * `undefined` switches back
+		 */
+		setAlternatives: (alternatives: { amount: bigint; token?: TokenAddress; }[] | undefined) => void;
 		addFeeFreeAccount: (account: InstanceType<typeof KeetaNetClient.lib.Account>) => void;
 	};
 	destroy: () => Promise<void>;
 	[Symbol.asyncDispose]: () => Promise<void>;
 };
 
-type KeetaNetClientGenericAccount = NonNullable<ConstructorParameters<typeof KeetaNetClient.UserClient>[0]['signer']>;
+type NodeLedgerConfig = NonNullable<NonNullable<Parameters<typeof createTestNode>[1]>['ledger']>;
+type NodeFeeResult = ReturnType<NonNullable<NodeLedgerConfig['computeFeeFromBlocks']>>;
+type KeetaNetClientGenericAccount =NonNullable<ConstructorParameters<typeof KeetaNetClient.UserClient>[0]['signer']>;
 type KeetaNetClientSeed = Parameters<typeof KeetaNetClient.lib.Account.fromSeed>[0];
 
 /**
@@ -50,6 +58,7 @@ export async function createNodeAndClient(userAccount?: KeetaNetClientGenericAcc
 	 */
 	let feesEnabled = false;
 	let feeAmount = 1n;
+	let feeAlternatives: { amount: bigint; token?: TokenAddress; }[] | undefined;
 
 	const testNode = await createTestNode(TestRepAccountNode, {
 		/*
@@ -71,6 +80,16 @@ export async function createNodeAndClient(userAccount?: KeetaNetClientGenericAcc
 					if (feeFreeAccounts.has(pubKey)) {
 						return(null);
 					}
+				}
+
+				if (feeAlternatives !== undefined) {
+					/*
+					 * The node package carries its own copy of the client
+					 * library, so its TokenAddress is a different type for
+					 * the compiler; at run time both are the same account
+					 */
+					// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+					return(feeAlternatives as unknown as NodeFeeResult);
 				}
 
 				return({
@@ -162,6 +181,13 @@ export async function createNodeAndClient(userAccount?: KeetaNetClientGenericAcc
 			},
 			setAmount: function(amount) {
 				feeAmount = amount;
+			},
+			setAlternatives: function(alternatives) {
+				if (alternatives !== undefined && alternatives.length === 0) {
+					throw(new Error('At least one fee alternative is required'));
+				}
+
+				feeAlternatives = alternatives === undefined ? undefined : [...alternatives];
 			},
 			addFeeFreeAccount: function(account) {
 				feeFreeAccounts.add(account.publicKeyString.get());
