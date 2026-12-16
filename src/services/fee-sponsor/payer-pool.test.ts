@@ -201,10 +201,8 @@ async function hold(pool: PayerPool<Item>, name: string, exclude?: ReadonlySet<I
 }
 
 test('payer pool: a task does not get an item it excludes', async function() {
-	const [a, b] = items('a', 'b');
-	if (a === undefined || b === undefined) {
-		throw(new Error('internal error: missing items'));
-	}
+	const a = { name: 'a' };
+	const b = { name: 'b' };
 	const pool = new PayerPool([a, b]);
 
 	/* Another idle item is handed out instead */
@@ -236,10 +234,8 @@ test('payer pool: a task does not get an item it excludes', async function() {
 });
 
 test('payer pool: a released item skips a waiter that excludes it and serves the next one', async function() {
-	const [a, b] = items('a', 'b');
-	if (a === undefined || b === undefined) {
-		throw(new Error('internal error: missing items'));
-	}
+	const a = { name: 'a' };
+	const b = { name: 'b' };
 	const pool = new PayerPool([a, b]);
 	const heldA = await hold(pool, 'a');
 	const heldB = await hold(pool, 'b');
@@ -267,10 +263,8 @@ test('payer pool: a released item skips a waiter that excludes it and serves the
 });
 
 test('payer pool: retiring the last item a waiter may get rejects that waiter only', async function() {
-	const [a, b] = items('a', 'b');
-	if (a === undefined || b === undefined) {
-		throw(new Error('internal error: missing items'));
-	}
+	const a = { name: 'a' };
+	const b = { name: 'b' };
 	const pool = new PayerPool([a, b]);
 	const heldB = await hold(pool, 'b', new Set([a]));
 
@@ -372,10 +366,7 @@ test('payer pool: a task whose deadline has passed gets no item, even an idle on
 	expect(ran).toBe(false);
 
 	/* With no item it may get, the code is "exhausted", deadline or not */
-	const [only] = items('only');
-	if (only === undefined) {
-		throw(new Error('internal error: missing item'));
-	}
+	const only = { name: 'only' };
 	const single = new PayerPool([only]);
 	expect(await outcomeOf(single.run(async function() {
 		return('never');

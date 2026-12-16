@@ -247,3 +247,42 @@ export async function setResolverInfo(
 		metadata: Resolver.Metadata.formatMetadata(value)
 	});
 }
+
+/**
+ * Make a second token on the test network, with fees switched off; the
+ * user client of the environment holds its supply
+ */
+export async function newToken(env: Pick<CreateNodeAndClientResponse, 'fees'> & { userClient: InstanceType<typeof KeetaNetClient.UserClient>; }): Promise<TokenAddress> {
+	const issuer = env.userClient;
+	env.fees.disable();
+	try {
+		const { account: token } = await issuer.generateIdentifier(KeetaNetClient.lib.Account.AccountKeyAlgorithm.TOKEN);
+		if (!token.isToken()) {
+			throw(new Error('internal error: the identifier is not a token'));
+		}
+
+		await issuer.setInfo({
+			name: '',
+			description: '',
+			metadata: '',
+			defaultPermission: new KeetaNetClient.lib.Permissions(['ACCESS'])
+		}, { account: token });
+		await issuer.modTokenSupplyAndBalance(1_000_000n, token);
+
+		return(token);
+	} finally {
+		env.fees.enable();
+	}
+}
+
+/**
+ * Hand out some of a token made by newToken, with fees switched off
+ */
+export async function giveToken(env: Pick<CreateNodeAndClientResponse, 'fees'> & { userClient: InstanceType<typeof KeetaNetClient.UserClient>; }, token: TokenAddress, to: InstanceType<typeof KeetaNetClient.lib.Account>, amount: bigint): Promise<void> {
+	env.fees.disable();
+	try {
+		await env.userClient.send(to, amount, token);
+	} finally {
+		env.fees.enable();
+	}
+}

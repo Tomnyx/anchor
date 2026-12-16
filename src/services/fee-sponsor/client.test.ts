@@ -2,7 +2,7 @@ import { expect, test, vi } from 'vitest';
 import * as http from 'node:http';
 import type { TokenAddress } from '@keetanetwork/keetanet-client/lib/account.js';
 import { FeeSponsor, KeetaNet } from '../../client/index.js';
-import { createNodeAndClient, setResolverInfo } from '../../lib/utils/tests/node.js';
+import { createNodeAndClient, giveToken, newToken, setResolverInfo } from '../../lib/utils/tests/node.js';
 import { KeetaAnchorCertificateRequiredError } from '../../lib/error.js';
 import Resolver from '../../lib/resolver.js';
 import type { ServiceMetadata } from '../../lib/resolver.ts';
@@ -44,13 +44,14 @@ async function makeEnv() {
 	const networkAlias = env.userClient.config.networkAlias;
 	const base = env.userClient.baseToken;
 
-	function clientFor(account: Account): UserClient {
+	function clientFor(signer: Account | null, options: { account?: Account; feeToken?: TokenAddress; prioritizeUserFeeTokens?: boolean; } = {}): UserClient {
 		return(new KeetaNet.UserClient({
 			client: env.client,
 			network,
 			networkAlias,
-			signer: account,
-			usePublishAid: false
+			signer,
+			usePublishAid: false,
+			...options
 		}));
 	}
 
@@ -256,24 +257,28 @@ async function proxiedSponsor(harness: Harness, payer: Account, respond: (sponso
 	});
 }
 
-/* The getVoteStaple calls made while `run` runs: how many for `hash`, and the hashes of all of them */
-async function lookupsDuring<T>(harness: Harness, hash: string, run: () => Promise<T>): Promise<{ value: T; lookups: number; hashes: string[]; }> {
+/*
+ * Record the getVoteStaple calls from now on, as the hashes looked up;
+ * after failFromNow() every further call rejects. Declare it with `using`,
+ * so it is restored when its scope ends.
+ */
+function recordLookups(harness: Harness): { hashes: () => string[]; failFromNow: () => void; [Symbol.dispose]: () => void; } {
 	const spy = vi.spyOn(harness.env.client, 'getVoteStaple');
-	try {
-		const value = await run();
-		const hashes = spy.mock.calls.map(function([called]) {
-			return(String(called));
-		});
-		return({
-			value,
-			lookups: hashes.filter(function(called) {
-				return(called === hash);
-			}).length,
-			hashes
-		});
-	} finally {
-		spy.mockRestore();
-	}
+	return({
+		hashes: function() {
+			return(spy.mock.calls.map(function([called]) {
+				return(String(called));
+			}));
+		},
+		failFromNow: function() {
+			spy.mockImplementation(async function() {
+				throw(new Error('lookup unavailable'));
+			});
+		},
+		[Symbol.dispose]: function() {
+			spy.mockRestore();
+		}
+	});
 }
 
 /**
@@ -468,23 +473,14 @@ test('T14b: a sponsor that refuses after it left a vote makes the fallback repor
 	const blocks = await harness.sendBlocks(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, recipient]);
 
-	/* Record the self-paid attempt and how it failed */
-	const realTransmit = user.userClient.transmit.bind(user.userClient);
-	const attemptErrors: unknown[] = [];
-	const selfPay = vi.spyOn(user.userClient, 'transmit').mockImplementation(async function(transmitBlocks, options) {
-		try {
-			return(await realTransmit(transmitBlocks, options));
-		} catch (attemptError) {
-			attemptErrors.push(attemptError);
-			throw(attemptError);
-		}
-	});
+	/* The self-paid attempt, passed through; it fails with the cause of the outcome error */
+	const selfPay = vi.spyOn(user.userClient, 'transmit');
 
 	const error = await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay: true }));
 	expect(error).toBeInstanceOf(KeetaFeeSponsorAnchorOutcomeUnknownError);
 	expect(selfPay).toHaveBeenCalledTimes(1);
-	expect(attemptErrors).toHaveLength(1);
-	expect(error instanceof Error ? error.cause : undefined).toBe(attemptErrors[0]);
+	const cause = error instanceof Error ? error.cause : undefined;
+	await expect(selfPay.mock.results[0]?.value).rejects.toBe(cause);
 	selfPay.mockRestore();
 
 	expect(await harness.ledgerState([user.account, recipient])).toEqual(before);
@@ -534,7 +530,10 @@ test.each([false, true])('T15a: a sponsor that does not answer in time and publi
 	expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
 }, 60_000);
 
-test('T15b: a lost answer after the sponsor published is found by the ledger lookup, without a self-paid publish', async function() {
+test.each([
+	{ label: 'without the fallback option', options: {}},
+	{ label: 'with fallbackToSelfPay', options: { fallbackToSelfPay: true }}
+])('T15b: a lost answer after the sponsor published is found by the ledger lookup, without a self-paid publish ($label)', async function({ options }) {
 	const harness = await makeEnv();
 	const payer = await harness.newFunded();
 	const user = await harness.newUser();
@@ -546,17 +545,13 @@ test('T15b: a lost answer after the sponsor published is found by the ledger loo
 	const client = new FeeSponsor.Client(user.userClient, { root: proxied.root });
 	const blocks = await harness.sendBlocks(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, payer, recipient]);
+	const selfPay = vi.spyOn(user.userClient, 'transmit');
 
-	const realTransmit = user.userClient.transmit.bind(user.userClient);
-	vi.spyOn(user.userClient, 'transmit').mockImplementation(async function(transmitBlocks, options) {
-		proxied.events.push('self-transmit');
-		return(await realTransmit(transmitBlocks, options));
-	});
-
-	const result = await client.sponsor(blocks, { timeoutMs: 2_000, fallbackToSelfPay: true });
+	const result = await client.sponsor(blocks, { timeoutMs: 2_000, ...options });
 
 	/* The sponsor answered the proxy; the client found the staple without publishing itself */
 	expect(proxied.events).toEqual(['sponsor-answered:200']);
+	expect(selfPay).toHaveBeenCalledTimes(0);
 	expect(result.paidBy).toBe('sponsor');
 	expect(result.feeAccount?.comparePublicKey(payer)).toBe(true);
 
@@ -729,26 +724,12 @@ test('T16b: the client refuses a UserClient that cannot sign for its own account
 	const user = newAccount();
 	const other = newAccount();
 
-	const readOnly = new KeetaNet.UserClient({
-		client: harness.env.client,
-		network: harness.network,
-		networkAlias: harness.networkAlias,
-		signer: null,
-		account: user,
-		usePublishAid: false
-	});
+	const readOnly = harness.clientFor(null, { account: user });
 	expect(function() {
 		return(new FeeSponsor.Client(readOnly, { root: user }));
 	}).toThrow('has no signer');
 
-	const mismatched = new KeetaNet.UserClient({
-		client: harness.env.client,
-		network: harness.network,
-		networkAlias: harness.networkAlias,
-		signer: user,
-		account: other,
-		usePublishAid: false
-	});
+	const mismatched = harness.clientFor(user, { account: other });
 	expect(function() {
 		return(new FeeSponsor.Client(mismatched, { root: user }));
 	}).toThrow('differs from its signer');
@@ -825,26 +806,6 @@ test('T22: after a refusal on a fee-free network the fallback publishes without 
 	expect(after[2]?.balance).toBe((before[2]?.balance ?? 0n) + AMOUNT);
 }, 60_000);
 
-test('T16c: a 200 that names the caller as fee account is reported as self-paid', async function() {
-	const harness = await makeEnv();
-	const user = await harness.newUser();
-	const recipient = newAccount();
-
-	await using stub = await startStub(async function(_ignore_body, response) {
-		answer(response, 200, JSON.stringify({ ok: true, published: true, blocksHash: 'AA', feeAccount: user.account.publicKeyString.get() }));
-	});
-	const root = await harness.publishRoot({ stub: stubEntry(`${stub.url}/api/sponsor`) });
-
-	const client = new FeeSponsor.Client(user.userClient, { root });
-	const blocks = await harness.sendBlocks(user.userClient, recipient);
-	const selfPay = vi.spyOn(user.userClient, 'transmit');
-
-	const result = await client.sponsor(blocks, { fallbackToSelfPay: true });
-	expect(result.paidBy).toBe('self');
-	expect(result.feeAccount?.comparePublicKey(user.account)).toBe(true);
-	expect(selfPay).toHaveBeenCalledTimes(0);
-}, 60_000);
-
 test('T26: a self-paid publish that does not report a publish, with the blocks not on the ledger, is an unknown outcome', async function() {
 	const harness = await makeEnv();
 	await using refusing = await refusingSponsor(harness);
@@ -873,7 +834,7 @@ test('T26: a self-paid publish that does not report a publish, with the blocks n
 	expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
 }, 60_000);
 
-test('T27: a timeout that is not a finite number above 0 is refused before anything is sent', async function() {
+test('T27: a timeout that is not a finite number above 0 is refused before anything is sent; a 200 that names the caller as fee account is reported as self-paid', async function() {
 	const harness = await makeEnv();
 	const user = await harness.newUser();
 	const recipient = newAccount();
@@ -881,7 +842,7 @@ test('T27: a timeout that is not a finite number above 0 is refused before anyth
 	let stubHits = 0;
 	await using stub = await startStub(async function(_ignore_body, response) {
 		stubHits++;
-		answer(response, 200, JSON.stringify({ ok: true, published: true, blocksHash: 'AA', feeAccount: null }));
+		answer(response, 200, JSON.stringify({ ok: true, published: true, blocksHash: 'AA', feeAccount: user.account.publicKeyString.get() }));
 	});
 	const root = await harness.publishRoot({ stub: stubEntry(`${stub.url}/api/sponsor`) });
 
@@ -895,6 +856,13 @@ test('T27: a timeout that is not a finite number above 0 is refused before anyth
 	}
 
 	expect(stubHits).toBe(0);
+	expect(selfPay).toHaveBeenCalledTimes(0);
+
+	/* A valid call reaches the stub, whose 200 names the caller as fee account */
+	const result = await client.sponsor(blocks, { fallbackToSelfPay: true });
+	expect(stubHits).toBe(1);
+	expect(result.paidBy).toBe('self');
+	expect(result.feeAccount?.comparePublicKey(user.account)).toBe(true);
 	expect(selfPay).toHaveBeenCalledTimes(0);
 }, 60_000);
 
@@ -919,36 +887,20 @@ async function chainedSends(harness: Harness, account: Account, to: Account, amo
 	return([first, second]);
 }
 
-/* A second token, made with fees switched off; the first account of the network holds its supply */
-async function newToken(harness: Harness): Promise<TokenAddress> {
-	const issuer = harness.env.userClient;
-	harness.env.fees.disable();
-	try {
-		const { account: token } = await issuer.generateIdentifier(KeetaNet.lib.Account.AccountKeyAlgorithm.TOKEN);
-		if (!token.isToken()) {
-			throw(new Error('internal error: the identifier is not a token'));
-		}
-
-		await issuer.setInfo({
-			name: '',
-			description: '',
-			metadata: '',
-			defaultPermission: new KeetaNet.lib.Permissions(['ACCESS'])
-		}, { account: token });
-		await issuer.modTokenSupplyAndBalance(1_000_000n, token);
-		return(token);
-	} finally {
-		harness.env.fees.enable();
-	}
-}
-
-async function giveToken(harness: Harness, token: TokenAddress, to: Account, amount: bigint): Promise<void> {
-	harness.env.fees.disable();
-	try {
-		await harness.env.userClient.send(to, amount, token);
-	} finally {
-		harness.env.fees.enable();
-	}
+/*
+ * Without the fallback, a new user's request gets the typed 503 of the
+ * sponsor with this reason, thrown as it is; nothing is published or locked
+ */
+async function expectUnavailableWithoutFallback(harness: Harness, root: Account, recipient: Account, reason: string, providerID?: string): Promise<void> {
+	const user = await harness.newUser();
+	const selfPay = vi.spyOn(user.userClient, 'transmit');
+	const options = providerID === undefined ? {} : { providerID };
+	const error = await rejectionOf(new FeeSponsor.Client(user.userClient, { root }).sponsor(await harness.sendBlocks(user.userClient, recipient), options));
+	expect({ reason, unavailable: Errors.Unavailable.isInstance(error) }).toEqual({ reason, unavailable: true });
+	expect(error, reason).toMatchObject({ reason, statusCode: 503, retryable: true });
+	expect(String(error), reason).not.toContain('may be locked');
+	expect(selfPay, reason).toHaveBeenCalledTimes(0);
+	expect(await harness.env.client.getPendingBlock(user.account), reason).toBeNull();
 }
 
 test('T30a: after a no-payer answer the fallback publishes self-paid; without it the 503 is thrown as it is', async function() {
@@ -960,16 +912,7 @@ test('T30a: after a no-payer answer the fallback publishes self-paid; without it
 	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
 
 	/* Without the fallback */
-	const userA = await harness.newUser();
-	const clientA = new FeeSponsor.Client(userA.userClient, { root });
-	const blocksA = await harness.sendBlocks(userA.userClient, recipient);
-	const selfPayA = vi.spyOn(userA.userClient, 'transmit');
-	const error = await rejectionOf(clientA.sponsor(blocksA));
-	expect(Errors.Unavailable.isInstance(error)).toBe(true);
-	expect(error).toMatchObject({ reason: 'no-payer', statusCode: 503, retryable: true });
-	expect(String(error)).not.toContain('may be locked');
-	expect(selfPayA).toHaveBeenCalledTimes(0);
-	expect(await harness.env.client.getPendingBlock(userA.account)).toBeNull();
+	await expectUnavailableWithoutFallback(harness, root, recipient, 'no-payer');
 
 	/* With the fallback */
 	const userB = await harness.newUser();
@@ -1000,14 +943,7 @@ test('T30b: after a busy or internal-error answer the fallback publishes self-pa
 		stubReason = reason;
 
 		/* Without the fallback */
-		const userA = await harness.newUser();
-		const selfPayA = vi.spyOn(userA.userClient, 'transmit');
-		const error = await rejectionOf(new FeeSponsor.Client(userA.userClient, { root }).sponsor(await harness.sendBlocks(userA.userClient, recipient), { providerID }));
-		expect({ reason, unavailable: Errors.Unavailable.isInstance(error) }).toEqual({ reason, unavailable: true });
-		expect(error).toMatchObject({ reason, statusCode: 503, retryable: true });
-		expect(String(error)).not.toContain('may be locked');
-		expect(selfPayA).toHaveBeenCalledTimes(0);
-		expect(await harness.env.client.getPendingBlock(userA.account)).toBeNull();
+		await expectUnavailableWithoutFallback(harness, root, recipient, reason, providerID);
 
 		/* With the fallback, a user who can pay */
 		const userB = await harness.newUser();
@@ -1081,21 +1017,10 @@ test('T35d and T35e: fee options the check does not know stop the fallback, unle
 	const recipient = newAccount();
 	await using refusing = await refusingSponsor(harness);
 
-	function clientWith(account: Account, options: { feeToken?: typeof harness.base; prioritizeUserFeeTokens?: boolean; }): UserClient {
-		return(new KeetaNet.UserClient({
-			client: harness.env.client,
-			network: harness.network,
-			networkAlias: harness.networkAlias,
-			signer: account,
-			usePublishAid: false,
-			...options
-		}));
-	}
-
 	/* T35d: ample funds, but fee options the check does not know */
 	for (const options of [{ feeToken: harness.base }, { prioritizeUserFeeTokens: true }]) {
 		const user = await harness.newFunded();
-		const userClient = clientWith(user, options);
+		const userClient = harness.clientFor(user, options);
 		const selfPay = vi.spyOn(userClient, 'transmit');
 		const error = await rejectionOf(new FeeSponsor.Client(userClient, { root: refusing.root }).sponsor(await harness.sendBlocks(userClient, recipient), { fallbackToSelfPay: true }));
 		expect({ options: Object.keys(options), refused: Errors.Refused.isInstance(error) }).toEqual({ options: Object.keys(options), refused: true });
@@ -1115,7 +1040,7 @@ test('T35d and T35e: fee options the check does not know stop the fallback, unle
 	const realResult = await bystander.userClient.transmit(await harness.sendBlocks(bystander.userClient, recipient, 1n));
 	expect(realResult.publish).toBe(true);
 	const feeTokenUser = await harness.newFunded();
-	const feeTokenClient = clientWith(feeTokenUser, { feeToken: harness.base });
+	const feeTokenClient = harness.clientFor(feeTokenUser, { feeToken: harness.base });
 	const feeTokenSelfPay = vi.spyOn(feeTokenClient, 'transmit').mockResolvedValueOnce(realResult);
 	await new FeeSponsor.Client(feeTokenClient, { root: refusing.root }).sponsor(await harness.sendBlocks(feeTokenClient, recipient), { fallbackToSelfPay: true, selfPayCheck: false });
 	expect(feeTokenSelfPay).toHaveBeenCalledTimes(1);
@@ -1125,12 +1050,12 @@ test('T35f: a fee asked in another token only is checked in that token', async f
 	const harness = await makeEnv();
 	const recipient = newAccount();
 	await using refusing = await refusingSponsor(harness);
-	const other = await newToken(harness);
+	const other = await newToken(harness.env);
 
 	/* Everything that pays a fee in the base token is done before the fee moves to the other token */
 	const baseOnly = await harness.newUser();
 	const withOther = await harness.newUser();
-	await giveToken(harness, other, withOther.account, 10n);
+	await giveToken(harness.env, other, withOther.account, 10n);
 	const baseOnlyBlocks = await harness.sendBlocks(baseOnly.userClient, recipient);
 	const withOtherBlocks = await harness.sendBlocks(withOther.userClient, recipient);
 	harness.env.fees.setAlternatives([{ amount: 3n, token: other }]);
@@ -1167,21 +1092,15 @@ test('T35g: a read of the check that fails, or no quotes at all, stops the fallb
 		} else {
 			spy = vi.spyOn(harness.env.client, 'getVoteQuotes').mockResolvedValueOnce([]);
 		}
-		let error: unknown;
-		let lookups: string[];
-		try {
-			({ value: error, hashes: lookups } = await lookupsDuring(harness, '', async function() {
-				return(await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay: true })));
-			}));
-		} finally {
-			spy.mockRestore();
-		}
+		using lookups = recordLookups(harness);
+		const error = await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay: true }));
+		spy.mockRestore();
 
 		/* A failed read looks at the ledger once; no quotes at all does not */
 		const submitted = blocks.map(function(block) {
 			return(block.hash.toString());
 		});
-		expect({ failure, lookups }).toEqual({ failure, lookups: failure === 'no-quotes' ? [] : submitted });
+		expect({ failure, lookups: lookups.hashes() }).toEqual({ failure, lookups: failure === 'no-quotes' ? [] : submitted });
 		expect({ failure, refused: Errors.Refused.isInstance(error) }).toEqual({ failure, refused: true });
 		expect(selfPay).toHaveBeenCalledTimes(0);
 		expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
@@ -1205,17 +1124,10 @@ test('T35h: an operation the check does not know stops the fallback', async func
 	/* The refusing sponsor asks no quotes, so a quote call would be the client's own */
 	const quotes = vi.spyOn(harness.env.client, 'getVoteQuotes');
 
-	let error: unknown;
-	let quoteCalls: number;
-	try {
-		error = await rejectionOf(new FeeSponsor.Client(user.userClient, { root: refusing.root }).sponsor([receive], { fallbackToSelfPay: true }));
-	} finally {
-		quoteCalls = quotes.mock.calls.length;
-		quotes.mockRestore();
-	}
+	const error = await rejectionOf(new FeeSponsor.Client(user.userClient, { root: refusing.root }).sponsor([receive], { fallbackToSelfPay: true }));
 	expect(Errors.Refused.isInstance(error)).toBe(true);
 	expect(selfPay).toHaveBeenCalledTimes(0);
-	expect(quoteCalls).toBe(0);
+	expect(quotes).toHaveBeenCalledTimes(0);
 }, 60_000);
 
 test('T34: a logger that always throws changes no outcome', async function() {
@@ -1241,24 +1153,6 @@ test('T34: a logger that always throws changes no outcome', async function() {
 	const error = await rejectionOf(new FeeSponsor.Client(poorClient, { root: refusing.root, logger }).sponsor(await harness.sendBlocks(poorClient, recipient, 20n), { fallbackToSelfPay: true }));
 	expect(Errors.Refused.isInstance(error)).toBe(true);
 	expect(await harness.env.client.getPendingBlock(poor)).toBeNull();
-}, 60_000);
-
-test('T36a: a lost answer without the fallback is found by the ledger lookup', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newFunded();
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	await using proxied = await proxiedSponsor(harness, payer, function() {
-		/* The response to the client is never written */
-	});
-
-	const client = new FeeSponsor.Client(user.userClient, { root: proxied.root });
-	const selfPay = vi.spyOn(user.userClient, 'transmit');
-	const result = await client.sponsor(await harness.sendBlocks(user.userClient, recipient), { timeoutMs: 2_000 });
-	expect(proxied.events).toEqual(['sponsor-answered:200']);
-	expect(result.paidBy).toBe('sponsor');
-	expect(result.feeAccount?.comparePublicKey(payer)).toBe(true);
-	expect(selfPay).toHaveBeenCalledTimes(0);
 }, 60_000);
 
 test('T36b: published, then the connection breaks: the sponsored result', async function() {
@@ -1307,7 +1201,7 @@ test('T36d: the ledger lookup gives no false success', async function() {
 	const recipient = newAccount();
 	let mode: 'first-only' | 'two-staples' | 'lookup-fails' = 'first-only';
 	let publisher: UserClient | undefined;
-	let lookup: { mockRestore: () => void; } | undefined;
+	let lookups: ReturnType<typeof recordLookups> | undefined;
 	const stubErrors: string[] = [];
 	await using stub = await startStub(async function(body, response) {
 		try {
@@ -1335,9 +1229,10 @@ test('T36d: the ledger lookup gives no false success', async function() {
 			} else {
 				/* Published as one staple, but the client cannot read the ledger */
 				await publisher.transmit([first, second]);
-				lookup = vi.spyOn(harness.env.client, 'getVoteStaple').mockImplementation(async function() {
-					throw(new Error('lookup unavailable'));
-				});
+				if (lookups === undefined) {
+					throw(new Error('internal error: no lookup recorder'));
+				}
+				lookups.failFromNow();
 			}
 		} catch (error) {
 			stubErrors.push(`${mode}: ${String(error)}`);
@@ -1357,24 +1252,17 @@ test('T36d: the ledger lookup gives no false success', async function() {
 			return(block.hash.toString());
 		});
 
-		/* Every lookup of a submitted block during the call is counted, also the ones the stub makes fail */
-		let error: unknown;
-		let lookups: string[];
-		try {
-			({ value: error, hashes: lookups } = await lookupsDuring(harness, '', async function() {
-				return(await rejectionOf(client.sponsor(blocks)));
-			}));
-		} finally {
-			lookup?.mockRestore();
-			lookup = undefined;
-		}
-		lookups = lookups.filter(function(hash) {
+		/* Every lookup of a submitted block during the call is recorded, also the ones the stub makes fail */
+		using recorder = recordLookups(harness);
+		lookups = recorder;
+		const error = await rejectionOf(client.sponsor(blocks));
+		const looked = recorder.hashes().filter(function(hash) {
 			return(submitted.includes(hash));
 		});
 
 		/* first-only: the first block is found, the second not; two staples: both found, they differ; failing lookup: the first read fails */
-		const expectedLookups = { 'first-only': 2, 'two-staples': 2, 'lookup-fails': 1 }[stubMode];
-		expect({ stubMode, lookups: lookups.length }).toEqual({ stubMode, lookups: expectedLookups });
+		const expectedLookups = stubMode === 'lookup-fails' ? submitted.slice(0, 1) : submitted;
+		expect({ stubMode, lookups: looked }).toEqual({ stubMode, lookups: expectedLookups });
 		expect(stubErrors).toEqual([]);
 		expect({ stubMode, isError: error instanceof Error }).toEqual({ stubMode, isError: true });
 		expect({ stubMode, http500: String(error).includes('Unexpected answer from the fee sponsor (HTTP 500)') }).toEqual({ stubMode, http500: true });
@@ -1405,10 +1293,9 @@ test('T36e: published, then a 200 whose body breaks off: the sponsored result, f
 		const blocks = await harness.sendBlocks(user.userClient, recipient);
 		const selfPay = vi.spyOn(user.userClient, 'transmit');
 
-		const { value: result, lookups } = await lookupsDuring(harness, blocks[0]?.hash.toString() ?? '', async function() {
-			return(await client.sponsor(blocks, { fallbackToSelfPay }));
-		});
-		expect({ fallbackToSelfPay, paidBy: result.paidBy, lookups }).toEqual({ fallbackToSelfPay, paidBy: 'sponsor', lookups: 1 });
+		using lookups = recordLookups(harness);
+		const result = await client.sponsor(blocks, { fallbackToSelfPay });
+		expect({ fallbackToSelfPay, paidBy: result.paidBy, lookups: lookups.hashes() }).toEqual({ fallbackToSelfPay, paidBy: 'sponsor', lookups: [blocks[0]?.hash.toString()] });
 		expect(result.feeAccount?.comparePublicKey(payer)).toBe(true);
 		expect(selfPay).toHaveBeenCalledTimes(0);
 	}
@@ -1429,10 +1316,9 @@ test('T36f: a 200 whose body breaks off, nothing published: an unknown outcome a
 		const blocks = await harness.sendBlocks(user.userClient, recipient);
 		const selfPay = vi.spyOn(user.userClient, 'transmit');
 
-		const { value: error, lookups } = await lookupsDuring(harness, blocks[0]?.hash.toString() ?? '', async function() {
-			return(await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay })));
-		});
-		expect({ fallbackToSelfPay, unknown: error instanceof KeetaFeeSponsorAnchorOutcomeUnknownError, lookups }).toEqual({ fallbackToSelfPay, unknown: true, lookups: 1 });
+		using lookups = recordLookups(harness);
+		const error = await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay }));
+		expect({ fallbackToSelfPay, unknown: error instanceof KeetaFeeSponsorAnchorOutcomeUnknownError, lookups: lookups.hashes() }).toEqual({ fallbackToSelfPay, unknown: true, lookups: [blocks[0]?.hash.toString()] });
 		expect(selfPay).toHaveBeenCalledTimes(0);
 		expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
 	}
@@ -1449,12 +1335,11 @@ test('T36g: a complete but malformed 200 stays an unexpected answer, without a l
 
 	const client = new FeeSponsor.Client(user.userClient, { root: proxied.root });
 	const blocks = await harness.sendBlocks(user.userClient, recipient);
-	const { value: error, lookups } = await lookupsDuring(harness, blocks[0]?.hash.toString() ?? '', async function() {
-		return(await rejectionOf(client.sponsor(blocks)));
-	});
+	using lookups = recordLookups(harness);
+	const error = await rejectionOf(client.sponsor(blocks));
 	expect(proxied.events).toEqual(['sponsor-answered:200']);
 	expect(String(error)).toContain('Unexpected answer from the fee sponsor (HTTP 200)');
-	expect(lookups).toBe(0);
+	expect(lookups.hashes()).toEqual([]);
 }, 60_000);
 
 test('T38: options changed during a request do not change it', async function() {
