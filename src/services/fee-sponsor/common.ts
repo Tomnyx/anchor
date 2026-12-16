@@ -27,7 +27,7 @@ export interface KeetaFeeSponsorAnchorSponsorRequestJSON {
 
 /**
  * Answer of a sponsored publish. A 200 always means the staple was
- * published; every other outcome is an error.
+ * published. Every other outcome is an error.
  *
  * `blocksHash` is the stable identifier of the published staple (the
  * same for every set of votes on it), and `feeAccount` the account that
@@ -197,7 +197,7 @@ type KeetaFeeSponsorAnchorUnavailableErrorJSON = ReturnType<KeetaAnchorUserError
  * publish the same blocks itself.
  *
  * {@link Errors.Refused} (403) is for the sponsor's decisions (policy,
- * budget); this error (503) is for conditions. A restored error always
+ * budget). This error (503) is for conditions. A restored error always
  * has status 503 and is retryable, whatever the body says.
  */
 class KeetaFeeSponsorAnchorUnavailableError extends KeetaAnchorUserError implements KeetaFeeSponsorAnchorUnavailableErrorProperties {

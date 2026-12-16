@@ -60,7 +60,7 @@ test('payer pool: one task per item at a time, all items in use, waiters served 
 		await settle();
 		expect(started).toEqual([0, 1]);
 
-		/* Release in reverse order; the waiters must still start in arrival order */
+		/* Release in reverse order. The waiters must still start in arrival order. */
 		gates[1]?.resolve();
 		await settle();
 		expect(started).toEqual([0, 1, 2]);
@@ -186,7 +186,7 @@ async function outcomeOf(promise: Promise<unknown>): Promise<string> {
 
 /*
  * Hold an item of the pool, the one named `name`, until the returned
- * release function is called; `exclude` steers the choice
+ * release function is called. `exclude` steers the choice.
  */
 async function hold(pool: PayerPool<Item>, name: string, exclude?: ReadonlySet<Item>): Promise<{ release: () => void; done: Promise<unknown>; }> {
 	const gate = deferred();
@@ -305,7 +305,7 @@ test('payer pool: a full queue rejects a task that would have to wait', async fu
 		return('never');
 	}, { maxWaiting: 0 }))).toBe('queue-full');
 
-	/* A limit of 1: the first waiter waits, the second is rejected */
+	/* A limit of 1: the first waiter waits. The second is rejected. */
 	const waiter = pool.run(async function(item) {
 		return(item.name);
 	}, { maxWaiting: 1 });
@@ -387,7 +387,7 @@ test('payer pool: at a release, a waiter whose deadline passed before its timer 
 	});
 	await settle();
 
-	/* The clock passes the deadline; the timer of 60 s has not run */
+	/* The clock passes the deadline. The timer of 60 s has not run. */
 	const clock = vi.spyOn(performance, 'now').mockReturnValue(start + 120_000);
 	try {
 		held.release();

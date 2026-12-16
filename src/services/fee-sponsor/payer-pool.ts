@@ -46,7 +46,7 @@ interface Waiter<T> {
  * A fixed set of items, each used by one task at a time.
  *
  * Tasks wait in arrival order for a free item they may get. A task may
- * retire its item, which takes it out of the pool for good; a task that
+ * retire its item, which takes it out of the pool for good. A task that
  * has no item left that it may get is rejected.
  */
 export class PayerPool<T extends object> {
@@ -94,8 +94,8 @@ export class PayerPool<T extends object> {
 	}
 
 	/**
-	 * Take a waiter out of the queue; it can never receive an item after
-	 * this
+	 * Take a waiter out of the queue. It can never receive an item after
+	 * this.
 	 */
 	#removeWaiter(waiter: Waiter<T>): void {
 		const index = this.#waiters.indexOf(waiter);
@@ -184,7 +184,7 @@ export class PayerPool<T extends object> {
 	 * Rejects with a {@link PayerPoolError} when no item is given: in this
 	 * order, `exhausted` when no item is left that the task may get,
 	 * `timeout` when its deadline has passed, `queue-full` when it would
-	 * have to wait and `maxWaiting` tasks are already waiting; a waiting
+	 * have to wait and `maxWaiting` tasks are already waiting. A waiting
 	 * task is rejected with `timeout` at its deadline, and with
 	 * `exhausted` when the last item it may get is retired.
 	 */

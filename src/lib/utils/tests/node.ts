@@ -23,8 +23,8 @@ type CreateNodeAndClientResponse = {
 		enable: () => void;
 		setAmount: (amount: bigint) => void;
 		/**
-		 * Ask the fee as these alternatives instead of `{ amount }`;
-		 * `undefined` switches back
+		 * Ask the fee as these alternatives instead of `{ amount }`.
+		 * `undefined` switches back.
 		 */
 		setAlternatives: (alternatives: { amount: bigint; token?: TokenAddress; }[] | undefined) => void;
 		addFeeFreeAccount: (account: InstanceType<typeof KeetaNetClient.lib.Account>) => void;
@@ -86,7 +86,7 @@ export async function createNodeAndClient(userAccount?: KeetaNetClientGenericAcc
 					/*
 					 * The node package carries its own copy of the client
 					 * library, so its TokenAddress is a different type for
-					 * the compiler; at run time both are the same account
+					 * the compiler. At run time both are the same account.
 					 */
 					// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
 					return(feeAlternatives as unknown as NodeFeeResult);
@@ -249,8 +249,8 @@ export async function setResolverInfo(
 }
 
 /**
- * Make a second token on the test network, with fees switched off; the
- * user client of the environment holds its supply
+ * Make a second token on the test network, with fees switched off. The
+ * user client of the environment holds its supply.
  */
 export async function newToken(env: Pick<CreateNodeAndClientResponse, 'fees'> & { userClient: InstanceType<typeof KeetaNetClient.UserClient>; }): Promise<TokenAddress> {
 	const issuer = env.userClient;

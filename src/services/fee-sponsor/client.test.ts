@@ -205,7 +205,7 @@ async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
 
 type Harness = Awaited<ReturnType<typeof makeEnv>>;
 
-/* A sponsor that refuses every request, published under `root` as "bank"; stopped when disposed */
+/* A sponsor that refuses every request, published under `root` as "bank". It is stopped when disposed. */
 async function refusingSponsor(harness: Harness): Promise<{ root: Account; payer: Account; [Symbol.asyncDispose]: () => Promise<void>; }> {
 	const payer = await harness.newFunded();
 	const server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], {
@@ -258,8 +258,8 @@ async function proxiedSponsor(harness: Harness, payer: Account, respond: (sponso
 }
 
 /*
- * Record the getVoteStaple calls from now on, as the hashes looked up;
- * after failFromNow() every further call rejects. Declare it with `using`,
+ * Record the getVoteStaple calls from now on, as the hashes looked up.
+ * After failFromNow() every further call rejects. Declare it with `using`,
  * so it is restored when its scope ends.
  */
 function recordLookups(harness: Harness): { hashes: () => string[]; failFromNow: () => void; [Symbol.dispose]: () => void; } {
@@ -418,7 +418,7 @@ test('T14: a refusal, for either reason, is thrown as it is without the fallback
 		expect(await harness.ledgerState([user.account, payerA, payerB, recipient])).toEqual(before);
 		expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
 
-		/* With the fallback: only the chosen provider is asked, once, and it refuses for its own reason; then one self-paid publish, without a lock, with the quotes that were checked */
+		/* With the fallback: only the chosen provider is asked, once, and it refuses for its own reason. Then one self-paid publish, without a lock, with the quotes that were checked. */
 		const answers = recordSponsorAnswers(Object.values(sponsorURLs));
 		let result: Awaited<ReturnType<typeof client.sponsor>>;
 		try {
@@ -461,7 +461,7 @@ test('T14b: a sponsor that refuses after it left a vote makes the fallback repor
 				}
 			});
 		} catch {
-			/* Expected: the votes were given, nothing was published */
+			/* Expected: the votes were given. Nothing was published. */
 		}
 
 		const refusal = new Errors.Refused({ reason: 'not-sponsored' }).asErrorResponse('application/json');
@@ -473,7 +473,7 @@ test('T14b: a sponsor that refuses after it left a vote makes the fallback repor
 	const blocks = await harness.sendBlocks(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, recipient]);
 
-	/* The self-paid attempt, passed through; it fails with the cause of the outcome error */
+	/* The self-paid attempt, passed through. It fails with the cause of the outcome error. */
 	const selfPay = vi.spyOn(user.userClient, 'transmit');
 
 	const error = await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay: true }));
@@ -549,7 +549,7 @@ test.each([
 
 	const result = await client.sponsor(blocks, { timeoutMs: 2_000, ...options });
 
-	/* The sponsor answered the proxy; the client found the staple without publishing itself */
+	/* The sponsor answered the proxy. The client found the staple without publishing itself. */
 	expect(proxied.events).toEqual(['sponsor-answered:200']);
 	expect(selfPay).toHaveBeenCalledTimes(0);
 	expect(result.paidBy).toBe('sponsor');
@@ -889,7 +889,8 @@ async function chainedSends(harness: Harness, account: Account, to: Account, amo
 
 /*
  * Without the fallback, a new user's request gets the typed 503 of the
- * sponsor with this reason, thrown as it is; nothing is published or locked
+ * sponsor with this reason, thrown as it is. Nothing is published or
+ * locked.
  */
 async function expectUnavailableWithoutFallback(harness: Harness, root: Account, recipient: Account, reason: string, providerID?: string): Promise<void> {
 	const user = await harness.newUser();
@@ -1096,7 +1097,7 @@ test('T35g: a read of the check that fails, or no quotes at all, stops the fallb
 		const error = await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay: true }));
 		spy.mockRestore();
 
-		/* A failed read looks at the ledger once; no quotes at all does not */
+		/* A failed read looks at the ledger once. No quotes at all does not. */
 		const submitted = blocks.map(function(block) {
 			return(block.hash.toString());
 		});
@@ -1260,7 +1261,7 @@ test('T36d: the ledger lookup gives no false success', async function() {
 			return(submitted.includes(hash));
 		});
 
-		/* first-only: the first block is found, the second not; two staples: both found, they differ; failing lookup: the first read fails */
+		/* first-only: the first block is found, the second not. Two staples: both are found, and they differ. Failing lookup: the first read fails. */
 		const expectedLookups = stubMode === 'lookup-fails' ? submitted.slice(0, 1) : submitted;
 		expect({ stubMode, lookups: looked }).toEqual({ stubMode, lookups: expectedLookups });
 		expect(stubErrors).toEqual([]);

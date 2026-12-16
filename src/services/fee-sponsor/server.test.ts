@@ -55,7 +55,7 @@ async function within<T>(promise: Promise<T>, ms: number, label: string): Promis
 	}
 }
 
-/* The value of a request that settled under Promise.allSettled; how it failed is thrown as it is */
+/* The value of a request that settled under Promise.allSettled. How it failed is thrown as it is. */
 function settledValue<T>(settled: PromiseSettledResult<T> | undefined): T {
 	if (settled === undefined) {
 		throw(new Error('internal error: no settled result'));
@@ -194,7 +194,7 @@ function sponsorConfig(harness: SponsorEnv, options: SponsorConfigOptions): { co
 	return({ config, policyCalls });
 }
 
-/* A started server; one that fails to start is disposed here, since no caller holds it yet */
+/* A started server. One that fails to start is disposed here, since no caller holds it yet. */
 async function startServer(config: KeetaAnchorFeeSponsorServerConfig): Promise<KeetaNetFeeSponsorAnchorHTTPServer> {
 	const server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
 	try {
@@ -248,7 +248,7 @@ function expectFieldError(response: { status: number; json: unknown; }, path: st
 	});
 }
 
-/* A funded user with signed blocks that send to the recipient; make it before any mock is installed */
+/* A funded user with signed blocks that send to the recipient. Make it before any mock is installed. */
 async function newRequest(harness: SponsorEnv, recipient: Account, amount = AMOUNT): Promise<{ account: Account; userClient: UserClient; snapshot: string[]; }> {
 	const user = await harness.newUser();
 	return({ account: user.account, userClient: user.userClient, snapshot: await harness.sendSnapshot(user.userClient, recipient, amount) });
@@ -302,7 +302,7 @@ async function buildBlock(harness: SponsorEnv, input: {
 	return(await builder.seal());
 }
 
-/* A logger that keeps the lines of the fee sponsor server, each as one string; with `throws` it then fails for each of them */
+/* A logger that keeps the lines of the fee sponsor server, each as one string. With `throws` it then fails for each of them. */
 function recordingLogger(throws = false): { logger: Logger; lines: (level?: string) => string[]; } {
 	const recorded: { level: string; line: string; }[] = [];
 	function line(level: string) {
@@ -406,7 +406,8 @@ function interceptFeeBlock(harness: SponsorEnv, after: (feeBlock: Block) => Prom
 
 /*
  * Make the server's next publish fail only after the payer's fee block was
- * made: the real fee callback runs to completion, then the transmit rejects
+ * made: the real fee callback runs to completion. Then the transmit
+ * rejects.
  */
 function failAfterFeeBlock(harness: SponsorEnv): ReturnType<typeof interceptFeeBlock> {
 	return(interceptFeeBlock(harness, async function() {
@@ -677,7 +678,7 @@ test('T4b: the budget stays a hard cap when the quotes understate the fee', asyn
 	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, payer, recipient]);
 
-	/* The quotes ask no fee; the votes then ask 5 */
+	/* The quotes ask no fee. The votes then ask 5. */
 	const quoteSpy = vi.spyOn(harness.env.client, 'getVoteQuotes').mockResolvedValueOnce([]);
 	const transmitsBefore = harness.transmitSpy.mock.calls.length;
 
@@ -813,7 +814,7 @@ test('T6: concurrent requests share the payers, one publish per payer at a time'
 		const usersBefore = await harness.ledgerState(accounts);
 		const payersBefore = await harness.ledgerState(payers);
 
-		/* Every request gets a handler at once; the barrier is opened whatever happens */
+		/* Every request gets a handler at once. The barrier is opened whatever happens. */
 		const settled = Promise.allSettled(requests.map(async function(request) {
 			return(await sponsorRequest(server, request.account, request.snapshot));
 		}));
@@ -878,7 +879,7 @@ test('T8b: a second request of an account while its first is under way is refuse
 	const secondSnapshot = await harness.sendSnapshot(user.userClient, recipient, AMOUNT + 1n);
 	const before = await harness.ledgerState([user.account, payer, recipient]);
 
-	/* The first request gets a handler at once; the barrier is opened whatever happens */
+	/* The first request gets a handler at once. The barrier is opened whatever happens. */
 	const firstOutcome = Promise.allSettled([sponsorRequest(server, user.account, firstSnapshot)]);
 	try {
 		await within(entered.promise, 30_000, 'the first request to reach the policy');
@@ -1171,7 +1172,7 @@ test('T23: a payer that may hold a pending block after a failed publish is retir
 		if (pendingReport === 'unreadable') {
 			/*
 			 * What the library does when no representative answers (see
-			 * the library test below): the pending read gives null, the
+			 * the library test below): the pending read gives null. The
 			 * head read rejects. Only the payers' heads are made unreadable.
 			 */
 			pendingSpy.mockResolvedValueOnce(null);
@@ -1351,7 +1352,7 @@ test('library: with no representative reachable, getPendingBlock resolves null w
 	}
 }, 60_000);
 
-/* The network asks the fee as 2 in the base token or 3 in another token; the budgets are 5 of each */
+/* The network asks the fee as 2 in the base token or 3 in another token. The budgets are 5 of each. */
 async function twoTokenSetup(harness: SponsorEnv): Promise<{ other: TokenAddress; budgets: Map<TokenAddress, bigint>; }> {
 	const other = await newToken(harness.env);
 	harness.env.fees.setAlternatives([{ amount: 2n }, { amount: 3n, token: other }]);
@@ -1439,7 +1440,7 @@ test('T28f: an empty map of budgets never reaches the fee block builder', async 
 	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
 	const payerBefore = await harness.balance(payer);
 
-	/* The quotes ask no fee; the votes then ask one, which the payer cannot pay within the budgets */
+	/* The quotes ask no fee. The votes then ask one, which the payer cannot pay within the budgets. */
 	const quoteSpy = vi.spyOn(harness.env.client, 'getVoteQuotes').mockResolvedValueOnce([]);
 	using builder = spyOnFeeBlockBuilder(harness);
 	const response = await sponsorRequest(server, user.account, snapshot);
@@ -1573,7 +1574,7 @@ test('T29d: once the publish was started no other payer is tried', async functio
 	const otherSnapshot = await harness.sendSnapshot(otherUser.userClient, recipient);
 	const balancesBefore = [await harness.balance(payerA), await harness.balance(payerB)];
 
-	/* The publish fails after the fee block was made; the spy counts only the server's own calls */
+	/* The publish fails after the fee block was made. The spy counts only the server's own calls. */
 	const intercepted = failAfterFeeBlock(harness);
 
 	const transmitsBefore = harness.transmitSpy.mock.calls.length;
@@ -1617,7 +1618,7 @@ async function lockAccount(harness: SponsorEnv, account: Account, snapshot: stri
 			}
 		});
 	} catch {
-		/* Expected: the votes were given, nothing was published */
+		/* Expected: the votes were given. Nothing was published. */
 	}
 
 	expect(await harness.env.client.getPendingBlock(account)).not.toBeNull();
@@ -1706,7 +1707,7 @@ test('T31c: on a fee-free network a locked account gets the same 400, and a plai
 	const { config } = sponsorConfig(harness, { payers: [payer] });
 	await using server = await startServer(config);
 
-	/* Locked while fees are on; asked again once they are off */
+	/* Locked while fees are on. Asked again once they are off. */
 	const lockedSnapshot = await harness.sendSnapshot(lockedUser.userClient, recipient);
 	await lockAccount(harness, lockedUser.account, lockedSnapshot);
 	harness.env.fees.disable();
@@ -1745,7 +1746,7 @@ test('T31e: LEDGER_SUCCESSOR_VOTE_EXISTS after the fee callback stays the fixed 
 	}
 	expect(KeetaNet.lib.Error.isInstance(voteExists) ? voteExists.code : voteExists).toBe('LEDGER_SUCCESSOR_VOTE_EXISTS');
 
-	/* The real fee callback runs to completion; then that error is thrown from it */
+	/* The real fee callback runs to completion. Then that error is thrown from it. */
 	const intercepted = interceptFeeBlock(harness, async function() {
 		throw(voteExists);
 	});
@@ -1815,7 +1816,7 @@ test('T32a: a request beyond the queue limit is a 503 busy at once and publishes
 		outcomes.push(Promise.allSettled([sponsorRequest(server, first.account, first.snapshot)]));
 		await within(held.entered, 30_000, 'the first publish to start');
 
-		/* The second request waits for the payer; the third would have to wait as well */
+		/* The second request waits for the payer. The third would have to wait as well. */
 		const queued = await startQueuedRequest(harness, server, second.account, second.snapshot);
 		outcomes.push(queued.outcome);
 		expect(queued.settled()).toBe(false);
@@ -2115,7 +2116,7 @@ test('T37: with requireCertificateChain, only an account with a certificate of a
 	 * The nonce order: one signed request, refused while the account has
 	 * no certificate, accepted once the certificate is published, and
 	 * refused when sent a third time. The certificate block is built
-	 * first and published in between; the sponsored block follows it.
+	 * first and published in between. The sponsored block follows it.
 	 */
 	const user = await harness.newUser();
 	const leaf = await buildCert({ issuer: trustedRootAccount, subject: user.account, issuerDN: trustedRoot.subjectDN, serial: 3, validForMs: DAY_MS });

@@ -24,7 +24,7 @@ export type KeetaFeeSponsorAnchorClientConfig = {
 	id?: string;
 	/**
 	 * Debug lines of this client. A throw in the logger is ignored. The
-	 * default resolver is given the same protected logger; a `resolver`
+	 * default resolver is given the same protected logger. A `resolver`
 	 * passed in here keeps the logger it was built with.
 	 */
 	logger?: Logger | undefined;
@@ -33,7 +33,7 @@ export type KeetaFeeSponsorAnchorClientConfig = {
 
 export interface KeetaFeeSponsorAnchorSponsorOptions {
 	/**
-	 * Use this provider; by default the first provider found is used
+	 * Use this provider. By default the first provider found is used.
 	 */
 	providerID?: string;
 
@@ -129,7 +129,7 @@ function protectLogger(logger: Logger): Logger {
 	});
 }
 
-/* Operation types the self-pay check knows; SEND is the one that spends */
+/* Operation types the self-pay check knows. SEND is the one that spends. */
 const SPENDING_OPERATION = KeetaNetLib.Block.OperationType.SEND;
 const NON_SPENDING_OPERATIONS: readonly unknown[] = [
 	KeetaNetLib.Block.OperationType.SET_REP,
@@ -163,7 +163,7 @@ function unexpectedAnswerError(status: number, detail: string | undefined, cause
 /**
  * The sponsor's answer did not arrive in time and one look at the ledger
  * did not show the blocks as published (the sponsor may still publish
- * them); or a self-paid publish after a typed "not published" answer
+ * them). Or a self-paid publish after a typed "not published" answer
  * could not be shown to have happened. No self-paid publish follows a
  * timeout: a caller that wants one checks the ledger and calls
  * `userClient.transmit` itself.
@@ -424,7 +424,7 @@ class KeetaFeeSponsorAnchorClient {
 			giveUp('the UserClient sets fee options the check does not know (set selfPayCheck: false to publish anyway)');
 		}
 
-		/* 2. Operation types; only SEND spends */
+		/* 2. Operation types. Only SEND spends. */
 		const blocks = parseBlocks(snapshot);
 		const spending = new Map<string, bigint>();
 		for (const block of blocks) {
@@ -582,18 +582,18 @@ class KeetaFeeSponsorAnchorClient {
 	/**
 	 * Have a sponsor publish the caller's blocks and pay their fee.
 	 *
-	 * The blocks are encoded once; every later step (signing, the
+	 * The blocks are encoded once. Every later step (signing, the
 	 * fallback, the result) works from that encoding.
 	 *
 	 * A refusal rejects with `Errors.Refused` (403), and a sponsor that
-	 * cannot handle the request with `Errors.Unavailable` (503); both say
+	 * cannot handle the request with `Errors.Unavailable` (503). Both say
 	 * that nothing was published, and with `fallbackToSelfPay` both lead
 	 * to a self-paid publish of the same blocks, behind the check of
 	 * `selfPayCheck`. When no answer arrives in time, or the transport
 	 * fails, or the sponsor answers with another server error, or the body
 	 * of a 200 or of a server error does not arrive, the client looks at
-	 * the ledger once and returns the published staple if it is there;
-	 * otherwise a timeout or a 200 without its body rejects with
+	 * the ledger once and returns the published staple if it is there.
+	 * Otherwise a timeout or a 200 without its body rejects with
 	 * {@link KeetaFeeSponsorAnchorOutcomeUnknownError} and the rest with
 	 * their own error. None of these leads to a self-paid publish. This
 	 * client never calls `recover` by itself.

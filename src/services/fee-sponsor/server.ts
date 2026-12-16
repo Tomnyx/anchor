@@ -61,7 +61,7 @@ export interface KeetaFeeSponsorAnchorPublishRecord {
 	blocksHash: string;
 	/** Public key of the payer, or null when the staple has no fee block */
 	feeAccount: string | null;
-	/** The amounts of the fee block, one entry per token (public key); empty without a fee block */
+	/** The amounts of the fee block, one entry per token (public key). Empty without a fee block. */
 	fees: { token: string; amount: bigint; }[];
 }
 
@@ -85,7 +85,7 @@ export interface KeetaAnchorFeeSponsorServerConfig extends KeetaAnchorMetadataSe
 		 * Decides whether this request is paid for. Called after the
 		 * request is authenticated and its blocks are validated, and
 		 * before any vote is requested. Only a literal `true` lets the
-		 * request go on; `false` refuses it (403), anything else
+		 * request go on. `false` refuses it (403). Anything else
 		 * (including a throw) is an internal error, answered with a 503
 		 * that says nothing was published.
 		 */
@@ -105,21 +105,21 @@ export interface KeetaAnchorFeeSponsorServerConfig extends KeetaAnchorMetadataSe
 		maxBlocks?: number;
 
 		/**
-		 * Most requests that may be waiting for a payer; a request beyond
+		 * Most requests that may be waiting for a payer. A request beyond
 		 * it is answered 503 `busy`. 0 means never wait. A whole number
-		 * from 0; default 100.
+		 * from 0. Default 100.
 		 */
 		maxQueueLength?: number;
 
 		/**
 		 * Time in milliseconds, from the start of a request's handler,
-		 * after which the server does not call `transmit` for it; inside
+		 * after which the server does not call `transmit` for it. Inside
 		 * that call the library may still wait before the vote request
 		 * leaves. A request still running at the deadline is answered 503
 		 * `busy`, unless it ends another way first (a policy that answers
 		 * `false` late still gives its 403). Nothing is interrupted: a
 		 * stalled policy or read still runs until it returns. A finite
-		 * number above 0 and at most 300 000; default 15 000.
+		 * number above 0 and at most 300 000. Default 15 000.
 		 */
 		maxPreVoteMs?: number;
 
@@ -132,7 +132,7 @@ export interface KeetaAnchorFeeSponsorServerConfig extends KeetaAnchorMetadataSe
 		 * notification, not a ledger: a crash between the publish and
 		 * the call loses it.
 		 *
-		 * The hook runs in the server process and is not awaited; a
+		 * The hook runs in the server process and is not awaited. A
 		 * throw or a rejection is logged. Synchronous work in it delays
 		 * this answer and everything else the server does.
 		 */
@@ -146,9 +146,9 @@ export interface KeetaAnchorFeeSponsorServerConfig extends KeetaAnchorMetadataSe
  * This follows the rule `UserClientBuilder.computeFeeBlock` uses for
  * `feeTokenBudgets`: per quote, the alternatives whose token is listed and
  * still covers the amount, base token first and then the other tokens in
- * map order; the quotes with the fewest such alternatives are served
+ * map order. The quotes with the fewest such alternatives are served
  * first, each from the first alternative that still fits. A quote without
- * a fee needs nothing; a quote with no alternative left does not fit.
+ * a fee needs nothing. A quote with no alternative left does not fit.
  */
 export function quotedFeesFitBudgets(quotes: readonly QuotedFee[], budgets: ReadonlyMap<TokenAddress, bigint>, baseToken: TokenAddress): boolean {
 	const baseTokenKey = baseToken.publicKeyString.get();
@@ -403,7 +403,7 @@ export class KeetaNetFeeSponsorAnchorHTTPServer extends KeetaAnchorMetadataServe
 	/**
 	 * The payers in configuration order, and whether each was taken out
 	 * of the pool. A payer is taken out when it may hold a pending block
-	 * after a failed publish; it stays out until the process is restarted.
+	 * after a failed publish. It stays out until the process is restarted.
 	 */
 	payerStatus(): { account: string; retired: boolean; }[] {
 		return(this.#payerAccounts.map((payer) => {
@@ -455,7 +455,7 @@ export class KeetaNetFeeSponsorAnchorHTTPServer extends KeetaAnchorMetadataServe
 
 	/**
 	 * A node read before the votes. A failure is logged and answered as
-	 * an internal error that says nothing was published; nothing of the
+	 * an internal error that says nothing was published. Nothing of the
 	 * cause is passed on.
 	 */
 	async #readBeforeVotes<T>(what: string, context: string, read: () => Promise<T>): Promise<T> {
@@ -469,7 +469,7 @@ export class KeetaNetFeeSponsorAnchorHTTPServer extends KeetaAnchorMetadataServe
 
 	/**
 	 * The budgets capped by what the payer holds, in the order of the
-	 * configured budgets; a token the payer cannot pay from is left out.
+	 * configured budgets. A token the payer cannot pay from is left out.
 	 * The fee block is built from this map, so it never asks the payer
 	 * for more than it holds.
 	 */
@@ -737,7 +737,7 @@ export class KeetaNetFeeSponsorAnchorHTTPServer extends KeetaAnchorMetadataServe
 
 		/*
 		 * 12. Publish, with a fee block from one of the payers. Each payer
-		 * is tried at most once, one at a time; a payer that cannot pay the
+		 * is tried at most once, one at a time. A payer that cannot pay the
 		 * quoted fees from its balance is skipped (and stays in the pool:
 		 * it can be funded again). Once `transmit` was called no other
 		 * payer is tried.
@@ -783,7 +783,7 @@ export class KeetaNetFeeSponsorAnchorHTTPServer extends KeetaAnchorMetadataServe
 		const blocksHash = result.published.voteStaple.blocksHash.toString();
 		this.#log('info', 'Published a sponsored staple:', context, 'fee account', feeAccount ?? 'none', 'fees', feeAmountsText(result.fees), 'blocksHash', blocksHash);
 
-		/* Outside the payer reservation; every call gets new objects */
+		/* Outside the payer reservation. Every call gets new objects. */
 		this.#notifyPublished({
 			account: account.publicKeyString.get(),
 			blockHashes: [...request.blockHashes],
@@ -837,7 +837,7 @@ export class KeetaNetFeeSponsorAnchorHTTPServer extends KeetaAnchorMetadataServe
 		let feeCallbackEntered = false;
 
 		/*
-		 * After the deadline the server does not call `transmit`; nothing
+		 * After the deadline the server does not call `transmit`. Nothing
 		 * stands between this check and the call. Inside that call the
 		 * library may still wait before the vote request leaves.
 		 */
@@ -909,9 +909,9 @@ export class KeetaNetFeeSponsorAnchorHTTPServer extends KeetaAnchorMetadataServe
 					const pending = await this.#client.getPendingBlock(fee.account);
 					/*
 					 * getPendingBlock also reads null when no
-					 * representative answers; reading the head
+					 * representative answers. Reading the head
 					 * fails then, so an unreachable network counts
-					 * as an unknown state
+					 * as an unknown state.
 					 */
 					await this.#client.getHeadBlock(fee.account);
 					blocked = pending !== null;
