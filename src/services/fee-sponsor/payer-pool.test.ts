@@ -106,20 +106,20 @@ test('payer pool: results and errors pass through, and a failing task releases i
 	expect(pool.size).toBe(1);
 });
 
-test('payer pool: a retired item gets no further task', async function() {
+test('payer pool: a retired item gets no further task; once the last item is retired, waiting and later tasks are rejected', async function() {
 	const pool = new PayerPool(items('a', 'b'));
 	const firstGate = deferred();
 	const seen: string[] = [];
 
 	/* Take "a" and retire it, while "b" stays free */
-	const retiring = pool.run(async function(item, retire) {
+	const retiringA = pool.run(async function(item, retire) {
 		await firstGate.promise;
 		retire();
 		return(item.name);
 	});
 	await settle();
 	firstGate.resolve();
-	expect(await retiring).toBe('a');
+	expect(await retiringA).toBe('a');
 	expect(pool.size).toBe(1);
 
 	for (let round = 0; round < 3; round++) {
@@ -127,30 +127,25 @@ test('payer pool: a retired item gets no further task', async function() {
 			seen.push(item.name);
 		});
 	}
-
 	expect(seen).toEqual(['b', 'b', 'b']);
-});
 
-test('payer pool: once the last item is retired, waiting and later tasks are rejected', async function() {
-	const pool = new PayerPool(items('only'));
-	const gate = deferred();
+	/* Retire "b", the last item, from a task that fails, while another task waits */
+	const lastGate = deferred();
 	let waiterRan = false;
-
-	const retiring = pool.run(async function(_ignore_item, retire) {
-		await gate.promise;
+	const retiringB = pool.run(async function(_ignore_item, retire) {
+		await lastGate.promise;
 		retire();
 		throw(new Error('publish failed'));
 	});
-
 	const waiting = pool.run(async function() {
 		waiterRan = true;
 	});
-	const outcomes = Promise.allSettled([retiring, waiting]);
+	const outcomes = Promise.allSettled([retiringB, waiting]);
 
 	await settle();
-	gate.resolve();
+	lastGate.resolve();
 
-	await expect(retiring).rejects.toThrow('publish failed');
+	await expect(retiringB).rejects.toThrow('publish failed');
 	await expect(waiting).rejects.toThrow('No payer is left in the pool');
 	await outcomes;
 	expect(waiterRan).toBe(false);

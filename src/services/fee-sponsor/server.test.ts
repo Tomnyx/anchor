@@ -212,13 +212,25 @@ async function sponsorRequest(server: KeetaNetFeeSponsorAnchorHTTPServer, signer
 	return(await post(url, await signedBody(url, signer, blocks)));
 }
 
-function expectFieldError(response: { status: number; json: unknown; }, path: string): void {
+function expectFieldError(response: { status: number; json: unknown; }, path: string, message?: string): void {
 	expect(response.status).toBe(400);
 	expect(response.json).toMatchObject({
 		ok: false,
 		name: 'KeetaAnchorUserValidationError',
-		data: { fields: [{ path }] }
+		data: { fields: [message === undefined ? { path } : { path, message }] }
 	});
+}
+
+/* A funded user with signed blocks that send to the recipient; make it before any mock is installed */
+async function newRequest(harness: SponsorEnv, recipient: Account, amount = AMOUNT): Promise<{ account: Account; userClient: UserClient; snapshot: string[]; }> {
+	const user = await harness.newUser();
+	return({ account: user.account, userClient: user.userClient, snapshot: await harness.sendSnapshot(user.userClient, recipient, amount) });
+}
+
+/* A 200 for a published staple, paid by that payer (null: no fee block) */
+function expectPublished(response: { status: number; json: unknown; }, payer: Account | null): void {
+	expect(response.status).toBe(200);
+	expect(response.json).toMatchObject({ ok: true, published: true, feeAccount: payer === null ? null : payer.publicKeyString.get() });
 }
 
 function expectUserError(response: { status: number; json: unknown; }, message: string | RegExp): void {
@@ -361,6 +373,55 @@ function spyOnFeeBlockBuilder(harness: SponsorEnv): { budgets: () => [string, bi
 	});
 }
 
+/*
+ * Let the server's next publish run the real fee callback, then call
+ * `after` with the fee block it made. `after` may return, and the publish
+ * goes on, or throw, and the publish fails after the fee block was made.
+ * The call is forwarded to the unwatched method, so the spy counts only
+ * the server's own calls. `errors` holds what that publish threw.
+ */
+function interceptFeeBlock(harness: SponsorEnv, after: (feeBlock: Block) => Promise<void>): { feeAccount: () => string | undefined; errors: unknown[]; } {
+	const realTransmit = KeetaNet.Client.prototype.transmit.bind(harness.env.client);
+	let feeAccount: string | undefined;
+	const errors: unknown[] = [];
+	harness.transmitSpy.mockImplementationOnce(async function(blocks, options) {
+		const generateFeeBlock = options?.generateFeeBlock;
+		if (generateFeeBlock === undefined) {
+			throw(new Error('internal error: no fee callback'));
+		}
+
+		try {
+			return(await realTransmit(blocks, {
+				...options,
+				generateFeeBlock: async function(staple, feeOptions) {
+					const feeBlock = await generateFeeBlock(staple, feeOptions);
+					feeAccount = feeBlock.account.publicKeyString.get();
+					await after(feeBlock);
+					return(feeBlock);
+				}
+			}));
+		} catch (error) {
+			errors.push(error);
+			throw(error);
+		}
+	});
+
+	return({
+		feeAccount: function() {
+			return(feeAccount);
+		},
+		errors
+	});
+}
+
+function keyOf(account: Account | TokenAddress): string {
+	return(account.publicKeyString.get());
+}
+
+function blocksHashOf(response: { json: unknown; }): string {
+	return(typeof response.json === 'object' && response.json !== null && 'blocksHash' in response.json ? String(response.json.blocksHash) : '');
+}
+
 test('T1: a sponsored request is published with a fee block of a payer, for one block and for two chained blocks', async function() {
 	const harness = await makeEnv();
 	const payer = await harness.newPayer();
@@ -374,8 +435,7 @@ test('T1: a sponsored request is published with a fee block of a payer, for one 
 	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
 	const response = await sponsorRequest(server, user.account, snapshot);
 
-	expect(response.status).toBe(200);
-	expect(response.json).toMatchObject({ ok: true, published: true, feeAccount: payer.publicKeyString.get() });
+	expectPublished(response, payer);
 	const staple = await harness.env.client.getVoteStaple(hashesOf(snapshot)[0] ?? '');
 	expect(staple).not.toBeNull();
 	expect(response.json).toMatchObject({ blocksHash: staple?.blocksHash.toString() });
@@ -391,8 +451,7 @@ test('T1: a sponsored request is published with a fee block of a payer, for one 
 	const chained = encodeBlocks([firstBlock, secondBlock]);
 	const chainedResponse = await sponsorRequest(server, user.account, chained);
 
-	expect(chainedResponse.status).toBe(200);
-	expect(chainedResponse.json).toMatchObject({ ok: true, published: true, feeAccount: payer.publicKeyString.get() });
+	expectPublished(chainedResponse, payer);
 	const chainedStaple = await harness.env.client.getVoteStaple(firstBlock.hash);
 	expect(chainedResponse.json).toMatchObject({ blocksHash: chainedStaple?.blocksHash.toString() });
 
@@ -449,41 +508,35 @@ test('T3a-T3c, T3e, T3f: blocks that are not the caller\'s own plain blocks are 
 	/* T3a: blocks of account B in a request signed by A */
 	const blocksOfB = await harness.sendSnapshot(userB.userClient, recipient);
 	const blocksOfBResponse = await sponsorRequest(server, userA.account, blocksOfB);
-	expectFieldError(blocksOfBResponse, 'blocks[0]');
-	expect(blocksOfBResponse.json).toMatchObject({ data: { fields: [{ message: 'The block must be signed by the requesting account alone' }] }});
+	expectFieldError(blocksOfBResponse, 'blocks[0]', 'The block must be signed by the requesting account alone');
 
 	/* A block on account B that A signed passes the signer check, and must fail the ownership check */
 	const ownership = 'The block must belong to the requesting account';
 	const signedByAOnB = await buildBlock(harness, { account: userB.account, signer: userA.account, to: recipient });
 	const onBResponse = await sponsorRequest(server, userA.account, encodeBlocks([signedByAOnB]));
-	expectFieldError(onBResponse, 'blocks[0]');
-	expect(onBResponse.json).toMatchObject({ data: { fields: [{ message: ownership }] }});
+	expectFieldError(onBResponse, 'blocks[0]', ownership);
 
 	const firstOfA = await buildBlock(harness, { account: userA.account, to: recipient });
 	const secondOnB = await buildBlock(harness, { account: userB.account, signer: userA.account, previous: firstOfA.hash.toString(), to: recipient });
 	const secondOnBResponse = await sponsorRequest(server, userA.account, encodeBlocks([firstOfA, secondOnB]));
-	expectFieldError(secondOnBResponse, 'blocks[1]');
-	expect(secondOnBResponse.json).toMatchObject({ data: { fields: [{ message: ownership }] }});
+	expectFieldError(secondOnBResponse, 'blocks[1]', ownership);
 
 	/* T3b: a fee block */
 	const feeBlock = await buildBlock(harness, { account: userA.account, to: payer, purpose: KeetaNet.lib.Block.Purpose.FEE });
 	expect(feeBlock.purpose).toBe(KeetaNet.lib.Block.Purpose.FEE);
 	const feeResponse = await sponsorRequest(server, userA.account, encodeBlocks([feeBlock]));
-	expectFieldError(feeResponse, 'blocks[0]');
-	expect(feeResponse.json).toMatchObject({ data: { fields: [{ message: 'A fee block cannot be sponsored' }] }});
+	expectFieldError(feeResponse, 'blocks[0]', 'A fee block cannot be sponsored');
 
 	/* T3c: a block of another network */
 	const otherNetwork = harness.network === KeetaNet.UserClient.Config.NetworkIDs.test ? KeetaNet.UserClient.Config.NetworkIDs.dev : KeetaNet.UserClient.Config.NetworkIDs.test;
 	const foreignBlock = await buildBlock(harness, { account: userA.account, to: recipient, network: otherNetwork });
 	const foreignResponse = await sponsorRequest(server, userA.account, encodeBlocks([foreignBlock]));
-	expectFieldError(foreignResponse, 'blocks[0]');
-	expect(foreignResponse.json).toMatchObject({ data: { fields: [{ message: 'The block is for another network' }] }});
+	expectFieldError(foreignResponse, 'blocks[0]', 'The block is for another network');
 
 	/* T3e: a block whose signer is not its account */
 	const otherSigner = await buildBlock(harness, { account: userA.account, signer: userB.account, to: recipient });
 	const otherSignerResponse = await sponsorRequest(server, userA.account, encodeBlocks([otherSigner]));
-	expectFieldError(otherSignerResponse, 'blocks[0]');
-	expect(otherSignerResponse.json).toMatchObject({ data: { fields: [{ message: 'The block must be signed by the requesting account alone' }] }});
+	expectFieldError(otherSignerResponse, 'blocks[0]', 'The block must be signed by the requesting account alone');
 
 	/* T3e: a block with an altered signature */
 	const valid = await harness.sendSnapshot(userA.userClient, recipient);
@@ -492,44 +545,14 @@ test('T3a-T3c, T3e, T3f: blocks that are not the caller\'s own plain blocks are 
 	/* The altered block cannot be parsed, so the request names the hash of the original */
 	const alteredURL = sponsorURL(server);
 	const alteredResponse = await post(alteredURL, await signedBody(alteredURL, userA.account, [altered.toString('base64')], userA.account, hashesOf(valid)));
-	expectFieldError(alteredResponse, 'blocks[0]');
-	expect(alteredResponse.json).toMatchObject({ data: { fields: [{ message: 'Not a validly signed block' }] }});
+	expectFieldError(alteredResponse, 'blocks[0]', 'Not a validly signed block');
 
 	/* T3f: a valid first block and a second block of another account */
 	const secondOfB = await buildBlock(harness, { account: userB.account, previous: hashesOf(valid)[0] ?? '', to: recipient });
 	const mixedResponse = await sponsorRequest(server, userA.account, [...valid, ...encodeBlocks([secondOfB])]);
-	expectFieldError(mixedResponse, 'blocks[1]');
-	expect(mixedResponse.json).toMatchObject({ data: { fields: [{ message: 'The block must be signed by the requesting account alone' }] }});
+	expectFieldError(mixedResponse, 'blocks[1]', 'The block must be signed by the requesting account alone');
 
 	expect(await harness.ledgerState([userA.account, userB.account, payer, recipient])).toEqual(before);
-	expect(policyCalls).toEqual([]);
-	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore);
-}, 60_000);
-
-test('T3d: a request signed by another key, and blocks swapped after signing, are refused', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newPayer();
-	const user = await harness.newUser();
-	const intruder = newAccount();
-	const recipient = newAccount();
-	const { config, policyCalls } = sponsorConfig(harness, { payers: [payer] });
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-	const url = sponsorURL(server);
-
-	const before = await harness.ledgerState([user.account, payer, recipient]);
-	const transmitsBefore = harness.transmitSpy.mock.calls.length;
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-
-	/* Signed by another key, claiming the user's account */
-	expectUserError(await post(url, await signedBody(url, intruder, snapshot, user.account)), 'Invalid signature');
-
-	/* Signed for one set of blocks, sent with another */
-	const otherSnapshot = await harness.sendSnapshot(user.userClient, recipient, AMOUNT + 1n);
-	const signed = await signedBody(url, user.account, snapshot);
-	expectUserError(await post(url, { ...signed, blocks: otherSnapshot }), 'Invalid signature');
-
-	expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(before);
 	expect(policyCalls).toEqual([]);
 	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore);
 }, 60_000);
@@ -556,8 +579,7 @@ test('T3g: blocks that do not chain, a first block behind the head, and a repeat
 
 	/* The same block twice */
 	const twice = await sponsorRequest(server, user.account, [...snapshot, ...snapshot]);
-	expectFieldError(twice, 'blocks[1]');
-	expect(twice.json).toMatchObject({ data: { fields: [{ message: 'The same block is listed more than once' }] }});
+	expectFieldError(twice, 'blocks[1]', 'The same block is listed more than once');
 
 	expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(before);
 
@@ -592,11 +614,12 @@ test('T3h: a payer of the sponsor cannot be sponsored', async function() {
 	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore);
 }, 60_000);
 
-test('T3i: a legacy signature, and a request signed for another sponsor, are refused', async function() {
+test('T3d: a request signed by another key, blocks swapped after signing, a legacy signature and a request signed for another sponsor are refused', async function() {
 	const harness = await makeEnv();
 	const payerA = await harness.newPayer();
 	const payerB = await harness.newPayer();
 	const user = await harness.newUser();
+	const intruder = newAccount();
 	const recipient = newAccount();
 	const sponsorA = sponsorConfig(harness, { payers: [payerA] });
 	const sponsorB = sponsorConfig(harness, { payers: [payerB] });
@@ -608,6 +631,15 @@ test('T3i: a legacy signature, and a request signed for another sponsor, are ref
 	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, payerA, payerB, recipient]);
 	const transmitsBefore = harness.transmitSpy.mock.calls.length;
+	const urlA = sponsorURL(serverA);
+
+	/* Signed by another key, claiming the user's account */
+	expectUserError(await post(urlA, await signedBody(urlA, intruder, snapshot, user.account)), 'Invalid signature');
+
+	/* Signed for one set of blocks, sent with another */
+	const otherSnapshot = await harness.sendSnapshot(user.userClient, recipient, AMOUNT + 1n);
+	const signedForOther = await signedBody(urlA, user.account, snapshot);
+	expectUserError(await post(urlA, { ...signedForOther, blocks: otherSnapshot }), 'Invalid signature');
 
 	/* Signed over the operation data only, as clients before request binding sign */
 	const legacySigned = await SignData(user.account.assertAccount(), getFeeSponsorSponsorSignable({ account: user.account, blockHashes: hashesOf(snapshot) }));
@@ -623,19 +655,24 @@ test('T3i: a legacy signature, and a request signed for another sponsor, are ref
 	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore);
 }, 60_000);
 
-test('T4: a quoted fee above the budget is refused before any vote; the same blocks are paid by a sponsor whose budget covers it', async function() {
-	const harness = await makeEnv();
-	harness.env.fees.setAmount(5n);
+test('T4: a quoted fee above the budget given at construction is refused before any vote; the same blocks are paid by a sponsor whose budget covers it', async function() {
+	const harness = await makeEnv({ fee: 5n });
 	const payerLow = await harness.newPayer();
 	const payerHigh = await harness.newPayer();
 	const user = await harness.newUser();
 	const recipient = newAccount();
-	const low = sponsorConfig(harness, { payers: [payerLow], budget: 4n });
-	const high = sponsorConfig(harness, { payers: [payerHigh], budget: 5n });
+
+	/* The budgets are read once: changing the caller's maps afterwards changes nothing */
+	const lowBudget = new Map([[harness.base, 4n]]);
+	const highBudget = new Map([[harness.base, 5n]]);
+	const low = sponsorConfig(harness, { payers: [payerLow], feeTokenBudgets: lowBudget });
+	const high = sponsorConfig(harness, { payers: [payerHigh], feeTokenBudgets: highBudget });
 	await using serverLow = new KeetaNetFeeSponsorAnchorHTTPServer(low.config);
 	await using serverHigh = new KeetaNetFeeSponsorAnchorHTTPServer(high.config);
 	await serverLow.start();
 	await serverHigh.start();
+	lowBudget.set(harness.base, 1000n);
+	highBudget.set(harness.base, 1n);
 
 	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, payerLow, payerHigh, recipient]);
@@ -650,8 +687,7 @@ test('T4: a quoted fee above the budget is refused before any vote; the same blo
 	expect(low.policyCalls).toHaveLength(1);
 
 	const paid = await sponsorRequest(serverHigh, user.account, snapshot);
-	expect(paid.status).toBe(200);
-	expect(paid.json).toMatchObject({ ok: true, published: true, feeAccount: payerHigh.publicKeyString.get() });
+	expectPublished(paid, payerHigh);
 	expect(await harness.balance(payerHigh)).toBe((before[2]?.balance ?? 0n) - 5n);
 	expect(await harness.balance(payerLow)).toBe(before[1]?.balance);
 	expect(await harness.balance(user.account)).toBe((before[0]?.balance ?? 0n) - AMOUNT);
@@ -866,12 +902,12 @@ test('T6: concurrent requests share the payers, one publish per payer at a time'
 	await round(4, 1);
 }, 120_000);
 
-test('T8a: the same signed request twice is accepted once', async function() {
+test('T8a: the same signed request twice, and the same blocks signed again, are accepted once', async function() {
 	const harness = await makeEnv();
 	const payer = await harness.newPayer();
 	const user = await harness.newUser();
 	const recipient = newAccount();
-	const { config } = sponsorConfig(harness, { payers: [payer] });
+	const { config, policyCalls } = sponsorConfig(harness, { payers: [payer] });
 	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
 	await server.start();
 	const url = sponsorURL(server);
@@ -880,14 +916,20 @@ test('T8a: the same signed request twice is accepted once', async function() {
 	const before = await harness.ledgerState([user.account, payer, recipient]);
 	const body = await signedBody(url, user.account, snapshot);
 
-	const first = await post(url, body);
-	expect(first.status).toBe(200);
+	expect((await post(url, body)).status).toBe(200);
+	const after = await harness.ledgerState([user.account, payer, recipient]);
+	const transmitsAfter = harness.transmitSpy.mock.calls.length;
 
+	/* The same bytes: the nonce was used. A fresh signature: the blocks are behind the head. */
 	expectUserError(await post(url, body), /nonce was already used/);
+	expectUserError(await sponsorRequest(server, user.account, snapshot), 'The first block does not extend the account head');
 
-	expect(await harness.balance(recipient)).toBe((before[2]?.balance ?? 0n) + AMOUNT);
-	expect(await harness.balance(payer)).toBe((before[1]?.balance ?? 0n) - 1n);
-	expect(await harness.balance(user.account)).toBe((before[0]?.balance ?? 0n) - AMOUNT);
+	expect(policyCalls).toHaveLength(1);
+	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsAfter);
+	expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(after);
+	expect(after[0]?.balance).toBe((before[0]?.balance ?? 0n) - AMOUNT);
+	expect(after[1]?.balance).toBe((before[1]?.balance ?? 0n) - 1n);
+	expect(after[2]?.balance).toBe((before[2]?.balance ?? 0n) + AMOUNT);
 }, 60_000);
 
 test('T8b: a second request of an account while its first is under way is refused', async function() {
@@ -931,32 +973,19 @@ test('T8b: a second request of an account while its first is under way is refuse
 	expect(await harness.balance(user.account)).toBe((before[0]?.balance ?? 0n) - AMOUNT);
 }, 60_000);
 
-test('T8c: the same blocks with a fresh signature after success are refused', async function() {
+test.each([
+	{ label: 'a funded payer', funds: 1000n },
+	{ label: 'a payer without funds', funds: 0n }
+])('T9: on a fee-free network the staple is published without a fee block through $label, which stays untouched; the record names no payer and no amounts', async function({ funds }) {
 	const harness = await makeEnv();
-	const payer = await harness.newPayer();
+	const payer = await harness.newPayer(funds);
 	const user = await harness.newUser();
 	const recipient = newAccount();
-	const { config, policyCalls } = sponsorConfig(harness, { payers: [payer] });
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-	expect((await sponsorRequest(server, user.account, snapshot)).status).toBe(200);
-
-	const after = await harness.ledgerState([user.account, payer, recipient]);
-	const transmitsBefore = harness.transmitSpy.mock.calls.length;
-	expectUserError(await sponsorRequest(server, user.account, snapshot), 'The first block does not extend the account head');
-	expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(after);
-	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore);
-	expect(policyCalls).toHaveLength(1);
-}, 60_000);
-
-test('T9: on a fee-free network the staple is published without a fee block', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newPayer();
-	const user = await harness.newUser();
-	const recipient = newAccount();
+	const records: KeetaFeeSponsorAnchorPublishRecord[] = [];
 	const { config } = sponsorConfig(harness, { payers: [payer] });
+	config.feeSponsor.onPublished = function(record) {
+		records.push(record);
+	};
 	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
 	await server.start();
 
@@ -964,14 +993,27 @@ test('T9: on a fee-free network the staple is published without a fee block', as
 	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, payer, recipient]);
 
-	const response = await sponsorRequest(server, user.account, snapshot);
-	expect(response.status).toBe(200);
-	expect(response.json).toMatchObject({ ok: true, published: true, feeAccount: null });
+	const builder = spyOnFeeBlockBuilder(harness);
+	try {
+		const response = await sponsorRequest(server, user.account, snapshot);
+		expectPublished(response, null);
+		expect(builder.budgets()).toEqual([]);
 
-	const after = await harness.ledgerState([user.account, payer, recipient]);
-	expect(after[0]?.balance).toBe((before[0]?.balance ?? 0n) - AMOUNT);
-	expect(after[1]).toEqual(before[1]);
-	expect(after[2]?.balance).toBe((before[2]?.balance ?? 0n) + AMOUNT);
+		const after = await harness.ledgerState([user.account, payer, recipient]);
+		expect(after[0]?.balance).toBe((before[0]?.balance ?? 0n) - AMOUNT);
+		expect(after[1]).toEqual(before[1]);
+		expect(after[2]?.balance).toBe((before[2]?.balance ?? 0n) + AMOUNT);
+
+		expect(records).toEqual([{
+			account: keyOf(user.account),
+			blockHashes: hashesOf(snapshot),
+			blocksHash: blocksHashOf(response),
+			feeAccount: null,
+			fees: []
+		}]);
+	} finally {
+		builder.restore();
+	}
 }, 60_000);
 
 test('T10: the constructor refuses an unusable configuration', async function() {
@@ -1088,28 +1130,13 @@ test('T18: a publish that fails after the votes is a 500; the user recovers with
 	 * was made (as probe Q10 did): the permanent votes are refused, after
 	 * the user's temporary votes were given
 	 */
-	const realTransmit = harness.env.client.transmit.bind(harness.env.client);
 	const payerClient = harness.clientFor(payer);
-	let feeBlockMade = false;
-	harness.transmitSpy.mockImplementationOnce(async function(blocks, options) {
-		const generateFeeBlock = options?.generateFeeBlock;
-		if (generateFeeBlock === undefined) {
-			throw(new Error('internal error: no fee callback'));
-		}
-
-		return(await realTransmit(blocks, {
-			...options,
-			generateFeeBlock: async function(staple, feeOptions) {
-				const feeBlock = await generateFeeBlock(staple, feeOptions);
-				feeBlockMade = true;
-				await payerClient.send(elsewhere, 1n, harness.base);
-				return(feeBlock);
-			}
-		}));
+	const intercepted = interceptFeeBlock(harness, async function() {
+		await payerClient.send(elsewhere, 1n, harness.base);
 	});
 
 	expectInternalError(await sponsorRequest(server, user.account, snapshot));
-	expect(feeBlockMade).toBe(true);
+	expect(intercepted.feeAccount()).toBe(keyOf(payer));
 	expect(await harness.ledgerState([user.account, recipient])).toEqual(before);
 
 	expect(await harness.env.client.getPendingBlock(user.account)).not.toBeNull();
@@ -1121,37 +1148,7 @@ test('T18: a publish that fails after the votes is a 500; the user recovers with
 	expect(await harness.env.client.getPendingBlock(payer)).toBeNull();
 	const otherSnapshot = await harness.sendSnapshot(otherUser.userClient, recipient);
 	const next = await sponsorRequest(server, otherUser.account, otherSnapshot);
-	expect(next.status).toBe(200);
-	expect(next.json).toMatchObject({ ok: true, published: true, feeAccount: payer.publicKeyString.get() });
-}, 60_000);
-
-test('T25: a payer without funds is refused before any vote, and pays once it is funded', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newPayer(0n);
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	const { config, policyCalls } = sponsorConfig(harness, { payers: [payer] });
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-	const before = await harness.ledgerState([user.account, payer, recipient]);
-	const transmitsBefore = harness.transmitSpy.mock.calls.length;
-
-	expectUnavailable(await sponsorRequest(server, user.account, snapshot), 'no-payer');
-	expect(policyCalls).toHaveLength(1);
-	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore);
-	expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(before);
-	expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
-
-	/* Funded, the same payer pays for the same blocks */
-	await harness.env.give(payer, 1000n);
-	const paid = await sponsorRequest(server, user.account, snapshot);
-	expect(paid.status).toBe(200);
-	expect(paid.json).toMatchObject({ ok: true, published: true, feeAccount: payer.publicKeyString.get() });
-	expect(await harness.balance(payer)).toBe(1000n - 1n);
-	expect(await harness.balance(user.account)).toBe((before[0]?.balance ?? 0n) - AMOUNT);
-	expect(await harness.balance(recipient)).toBe((before[2]?.balance ?? 0n) + AMOUNT);
+	expectPublished(next, payer);
 }, 60_000);
 
 test('T19: a policy that fails or answers anything but a boolean is a 503 internal-error that does not leak; a policy that changes its input does not change the publish', async function() {
@@ -1206,37 +1203,7 @@ test('T19: a policy that fails or answers anything but a boolean is a 503 intern
 	expect(await harness.balance(recipient)).toBe((before[2]?.balance ?? 0n) + AMOUNT);
 }, 60_000);
 
-test('T20: changing the budget map after construction does not change the cap', async function() {
-	const harness = await makeEnv();
-	harness.env.fees.setAmount(5n);
-	const payerA = await harness.newPayer();
-	const payerB = await harness.newPayer();
-	const userA = await harness.newUser();
-	const userB = await harness.newUser();
-	const recipient = newAccount();
-
-	/* Budget 5 is enough; lowering the caller's map afterwards must not matter */
-	const enoughBudget = new Map([[harness.base, 5n]]);
-	await using enough = new KeetaNetFeeSponsorAnchorHTTPServer(sponsorConfig(harness, { payers: [payerA], feeTokenBudgets: enoughBudget }).config);
-	await enough.start();
-	enoughBudget.set(harness.base, 1n);
-
-	/* Budget 4 is not; raising the caller's map afterwards must not matter */
-	const lowBudget = new Map([[harness.base, 4n]]);
-	await using low = new KeetaNetFeeSponsorAnchorHTTPServer(sponsorConfig(harness, { payers: [payerB], feeTokenBudgets: lowBudget }).config);
-	await low.start();
-	lowBudget.set(harness.base, 1000n);
-
-	const paid = await sponsorRequest(enough, userA.account, await harness.sendSnapshot(userA.userClient, recipient));
-	expect(paid.status).toBe(200);
-
-	const refused = await sponsorRequest(low, userB.account, await harness.sendSnapshot(userB.userClient, recipient));
-	expect(refused.status).toBe(403);
-	expect(refused.json).toMatchObject({ reason: 'fee-over-budget' });
-	expect(await harness.env.client.getPendingBlock(userB.account)).toBeNull();
-}, 60_000);
-
-test('T21: a publish that reports it did not happen, or reports a publish flag that is not a literal true, is an internal error', async function() {
+test('T21: a publish that reports it did not happen, or reports a publish flag that is not a literal true, is an internal error; after a fee block was made the payer is checked', async function() {
 	const harness = await makeEnv();
 	const payer = await harness.newPayer();
 	const user = await harness.newUser();
@@ -1269,32 +1236,23 @@ test('T21: a publish that reports it did not happen, or reports a publish flag t
 		expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore + 1);
 		expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(before);
 	}
-}, 60_000);
 
-test('T21b: a publish reported as not done after a fee block was made runs the pending check for that payer', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newPayer();
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	const { config } = sponsorConfig(harness, { payers: [payer] });
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-
+	/* A real publish, fee block included, reported as not done: the payer of that fee block is checked */
 	const realTransmit = harness.env.client.transmit.bind(harness.env.client);
 	harness.transmitSpy.mockImplementationOnce(async function(blocks, options) {
 		const result = await realTransmit(blocks, options);
 		return({ ...result, publish: false });
 	});
 	const pendingSpy = vi.spyOn(harness.env.client, 'getPendingBlock');
-
-	expectInternalError(await sponsorRequest(server, user.account, snapshot));
-
-	const payerChecks = pendingSpy.mock.calls.filter(function([account]) {
-		return(KeetaNet.lib.Account.toAccount(account).comparePublicKey(payer));
-	});
-	expect(payerChecks).toHaveLength(1);
+	try {
+		expectInternalError(await sponsorRequest(server, user.account, snapshot));
+		const payerChecks = pendingSpy.mock.calls.filter(function([account]) {
+			return(KeetaNet.lib.Account.toAccount(account).comparePublicKey(payer));
+		});
+		expect(payerChecks).toHaveLength(1);
+	} finally {
+		pendingSpy.mockRestore();
+	}
 }, 60_000);
 
 test('T23: a payer that may hold a pending block after a failed publish is retired', async function() {
@@ -1307,35 +1265,13 @@ test('T23: a payer that may hold a pending block after a failed publish is retir
 	 * transmit is made to reject
 	 */
 	function failAfterFeeBlock(): { feeAccount: () => string | undefined; } {
-		const realTransmit = harness.env.client.transmit.bind(harness.env.client);
-		let feeAccount: string | undefined;
-		harness.transmitSpy.mockImplementationOnce(async function(blocks, options) {
-			const generateFeeBlock = options?.generateFeeBlock;
-			if (generateFeeBlock === undefined) {
-				throw(new Error('internal error: no fee callback'));
-			}
-
-			return(await realTransmit(blocks, {
-				...options,
-				generateFeeBlock: async function(staple, feeOptions) {
-					const feeBlock = await generateFeeBlock(staple, feeOptions);
-					feeAccount = feeBlock.account.publicKeyString.get();
-					throw(new Error('injected failure after the fee block was made'));
-				}
-			}));
-		});
-
-		return({
-			feeAccount: function() {
-				return(feeAccount);
-			}
-		});
+		return(interceptFeeBlock(harness, async function() {
+			throw(new Error('injected failure after the fee block was made'));
+		}));
 	}
 
-	/* A funded user with signed blocks, made before any mock is installed */
 	async function prepare(): Promise<{ account: Account; snapshot: string[]; }> {
-		const user = await harness.newUser();
-		return({ account: user.account, snapshot: await harness.sendSnapshot(user.userClient, recipient) });
+		return(await newRequest(harness, recipient));
 	}
 
 	async function request(server: KeetaNetFeeSponsorAnchorHTTPServer, prepared?: { account: Account; snapshot: string[]; }): Promise<{ status: number; json: unknown; }> {
@@ -1554,10 +1490,6 @@ async function twoTokenSetup(harness: SponsorEnv): Promise<{ other: TokenAddress
 	return({ other, budgets: new Map([[harness.base, 5n], [other, 5n]]) });
 }
 
-function keyOf(account: Account | TokenAddress): string {
-	return(account.publicKeyString.get());
-}
-
 test('T28a: a payer without base token pays in the other token', async function() {
 	const harness = await makeEnv();
 	const { other, budgets } = await twoTokenSetup(harness);
@@ -1579,8 +1511,7 @@ test('T28a: a payer without base token pays in the other token', async function(
 		let otherBalance = await harness.env.client.getBalance(payer, other);
 		for (const user of users) {
 			const response = await sponsorRequest(server, user.account, user.snapshot);
-			expect(response.status).toBe(200);
-			expect(response.json).toMatchObject({ ok: true, published: true, feeAccount: keyOf(payer) });
+			expectPublished(response, payer);
 			expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
 
 			const balanceAfter = await harness.env.client.getBalance(payer, other);
@@ -1599,10 +1530,13 @@ test('T28a: a payer without base token pays in the other token', async function(
 	}
 }, 60_000);
 
-test('T28b: a payer with too little base token pays in the other token', async function() {
+test.each([
+	{ label: 'too little base token: pays in the other token', base: 1n, baseAfter: 1n, otherAfter: 97n, baseBudget: 1n },
+	{ label: 'enough of both tokens: pays in the base token', base: 1000n, baseAfter: 998n, otherAfter: 100n, baseBudget: 5n }
+])('T28b: a payer with $label', async function({ base, baseAfter, otherAfter, baseBudget }) {
 	const harness = await makeEnv();
 	const { other, budgets } = await twoTokenSetup(harness);
-	const payer = await harness.newPayer(1n);
+	const payer = await harness.newPayer(base);
 	await giveToken(harness, other, payer, 100n);
 	const user = await harness.newUser();
 	const recipient = newAccount();
@@ -1616,34 +1550,9 @@ test('T28b: a payer with too little base token pays in the other token', async f
 		const response = await sponsorRequest(server, user.account, snapshot);
 		expect(response.status).toBe(200);
 		expect(response.json).toMatchObject({ feeAccount: keyOf(payer) });
-		expect(await harness.env.client.getBalance(payer, other)).toBe(97n);
-		expect(await harness.balance(payer)).toBe(1n);
-		expect(builder.budgets()).toEqual([[[keyOf(harness.base), 1n], [keyOf(other), 5n]]]);
-	} finally {
-		builder.restore();
-	}
-}, 60_000);
-
-test('T28c: a payer with enough of both tokens pays in the base token', async function() {
-	const harness = await makeEnv();
-	const { other, budgets } = await twoTokenSetup(harness);
-	const payer = await harness.newPayer(1000n);
-	await giveToken(harness, other, payer, 100n);
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	const { config } = sponsorConfig(harness, { payers: [payer], feeTokenBudgets: budgets });
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-
-	const builder = spyOnFeeBlockBuilder(harness);
-	try {
-		const response = await sponsorRequest(server, user.account, snapshot);
-		expect(response.status).toBe(200);
-		expect(response.json).toMatchObject({ feeAccount: keyOf(payer) });
-		expect(await harness.balance(payer)).toBe(998n);
-		expect(await harness.env.client.getBalance(payer, other)).toBe(100n);
-		expect(builder.budgets()).toEqual([[[keyOf(harness.base), 5n], [keyOf(other), 5n]]]);
+		expect(await harness.balance(payer)).toBe(baseAfter);
+		expect(await harness.env.client.getBalance(payer, other)).toBe(otherAfter);
+		expect(builder.budgets()).toEqual([[[keyOf(harness.base), baseBudget], [keyOf(other), 5n]]]);
 	} finally {
 		builder.restore();
 	}
@@ -1666,28 +1575,6 @@ test('T28d: the cap of the fee block follows the payer\'s balance', async functi
 		expect(response.json).toMatchObject({ feeAccount: keyOf(payer) });
 		expect(await harness.balance(payer)).toBe(1n);
 		expect(builder.budgets()).toEqual([[[keyOf(harness.base), 4n]]]);
-	} finally {
-		builder.restore();
-	}
-}, 60_000);
-
-test('T28e: on a fee-free network a payer without funds still publishes, and no fee block is built', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newPayer(0n);
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	const { config } = sponsorConfig(harness, { payers: [payer] });
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-	harness.env.fees.disable();
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-
-	const builder = spyOnFeeBlockBuilder(harness);
-	try {
-		const response = await sponsorRequest(server, user.account, snapshot);
-		expect(response.status).toBe(200);
-		expect(response.json).toMatchObject({ ok: true, published: true, feeAccount: null });
-		expect(builder.budgets()).toEqual([]);
 	} finally {
 		builder.restore();
 	}
@@ -1766,18 +1653,20 @@ test('T29a: a payer without funds among three is skipped; the policy and the quo
 	expect(await harness.env.client.getHeadBlock(unfunded)).toBeNull();
 }, 120_000);
 
-test('T29b: when no payer can pay, the answer is a 503 that says nothing was published', async function() {
+test.each([1, 2])('T29b: when no payer can pay (%i payers), the answer is a 503 that says nothing was published; a funded payer then pays for the same blocks', async function(payerCount) {
 	const harness = await makeEnv();
-	const payerA = await harness.newPayer(0n);
-	const payerB = await harness.newPayer(0n);
+	const payers: Account[] = [];
+	for (let index = 0; index < payerCount; index++) {
+		payers.push(await harness.newPayer(0n));
+	}
 	const user = await harness.newUser();
 	const recipient = newAccount();
-	const { config, policyCalls } = sponsorConfig(harness, { payers: [payerA, payerB] });
+	const { config, policyCalls } = sponsorConfig(harness, { payers });
 	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
 	await server.start();
 
 	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-	const before = await harness.ledgerState([user.account, payerA, payerB, recipient]);
+	const before = await harness.ledgerState([user.account, recipient, ...payers]);
 	const transmitsBefore = harness.transmitSpy.mock.calls.length;
 	const quoteSpy = vi.spyOn(harness.env.client, 'getVoteQuotes');
 
@@ -1796,13 +1685,19 @@ test('T29b: when no payer can pay, the answer is a 503 that says nothing was pub
 	quoteSpy.mockRestore();
 	expect(policyCalls).toHaveLength(1);
 	expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
-	expect(await harness.ledgerState([user.account, payerA, payerB, recipient])).toEqual(before);
+	expect(await harness.ledgerState([user.account, recipient, ...payers])).toEqual(before);
 
-	/* Funded, a payer publishes the same blocks */
-	await harness.env.give(payerB, 1000n);
+	/* Funded, the last payer publishes the same blocks */
+	const funded = payers[payers.length - 1];
+	if (funded === undefined) {
+		throw(new Error('internal error: no payer'));
+	}
+	await harness.env.give(funded, 1000n);
 	const paid = await sponsorRequest(server, user.account, snapshot);
-	expect(paid.status).toBe(200);
-	expect(paid.json).toMatchObject({ ok: true, published: true, feeAccount: keyOf(payerB) });
+	expectPublished(paid, funded);
+	expect(await harness.balance(funded)).toBe(1000n - 1n);
+	expect(await harness.balance(user.account)).toBe((before[0]?.balance ?? 0n) - AMOUNT);
+	expect(await harness.balance(recipient)).toBe((before[1]?.balance ?? 0n) + AMOUNT);
 }, 60_000);
 
 test('T29c: a failed read before the votes is a 503 internal-error that does not leak; the next request is served', async function() {
@@ -1859,28 +1754,14 @@ test('T29d: once the publish was started no other payer is tried', async functio
 	 * goes to the unwatched method, so the spy counts only the server's
 	 * own calls.
 	 */
-	const realTransmit = KeetaNet.Client.prototype.transmit.bind(harness.env.client);
-	let feeAccount: string | undefined;
-	harness.transmitSpy.mockImplementationOnce(async function(blocks, options) {
-		const generateFeeBlock = options?.generateFeeBlock;
-		if (generateFeeBlock === undefined) {
-			throw(new Error('internal error: no fee callback'));
-		}
-
-		return(await realTransmit(blocks, {
-			...options,
-			generateFeeBlock: async function(staple, feeOptions) {
-				const feeBlock = await generateFeeBlock(staple, feeOptions);
-				feeAccount = feeBlock.account.publicKeyString.get();
-				throw(new Error('injected failure after the fee block was made'));
-			}
-		}));
+	const intercepted = interceptFeeBlock(harness, async function() {
+		throw(new Error('injected failure after the fee block was made'));
 	});
 
 	const transmitsBefore = harness.transmitSpy.mock.calls.length;
 	expectInternalError(await sponsorRequest(server, user.account, snapshot));
 	expect(harness.transmitSpy.mock.calls.length).toBe(transmitsBefore + 1);
-	expect(feeAccount).toBe(keyOf(payerA));
+	expect(intercepted.feeAccount()).toBe(keyOf(payerA));
 	expect([await harness.balance(payerA), await harness.balance(payerB)]).toEqual(balancesBefore);
 
 	const next = await sponsorRequest(server, otherUser.account, otherSnapshot);
@@ -2029,35 +1910,27 @@ test('T31b: another ledger refusal before the fee callback stays a 500', async f
 	expect(await harness.balance(payer)).toBe(payerBefore);
 }, 60_000);
 
-test('T31c: a failed publish on a fee-free network stays a 500', async function() {
+test('T31c: on a fee-free network a locked account gets the same 400, and a plain failure of the publish stays a 500', async function() {
 	const harness = await makeEnv();
 	const payer = await harness.newPayer();
-	const user = await harness.newUser();
+	const lockedUser = await harness.newUser();
+	const otherUser = await harness.newUser();
 	const recipient = newAccount();
 	const { config } = sponsorConfig(harness, { payers: [payer] });
 	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
 	await server.start();
+
+	/* Locked while fees are on; asked again once they are off */
+	const lockedSnapshot = await harness.sendSnapshot(lockedUser.userClient, recipient);
+	await lockAccount(harness, lockedUser.account, lockedSnapshot);
 	harness.env.fees.disable();
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-
-	harness.transmitSpy.mockRejectedValueOnce(new Error('a plain failure of the publish'));
-	expectInternalError(await sponsorRequest(server, user.account, snapshot));
-}, 60_000);
-
-test('T31d: a locked account on a fee-free network gets the same 400', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newPayer();
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	const { config } = sponsorConfig(harness, { payers: [payer] });
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-
-	await lockAccount(harness, user.account, snapshot);
-	harness.env.fees.disable();
-	expectLocked(await sponsorRequest(server, user.account, snapshot));
+	expectLocked(await sponsorRequest(server, lockedUser.account, lockedSnapshot));
 	expect(server.payerStatus()).toEqual([{ account: keyOf(payer), retired: false }]);
+
+	/* Without a fee the fee callback never runs, and an ordinary failure is no lock */
+	const otherSnapshot = await harness.sendSnapshot(otherUser.userClient, recipient);
+	harness.transmitSpy.mockRejectedValueOnce(new Error('a plain failure of the publish'));
+	expectInternalError(await sponsorRequest(server, otherUser.account, otherSnapshot));
 }, 60_000);
 
 test('T31e: LEDGER_SUCCESSOR_VOTE_EXISTS after the fee callback stays the fixed 500 and runs the payer check', async function() {
@@ -2088,29 +1961,10 @@ test('T31e: LEDGER_SUCCESSOR_VOTE_EXISTS after the fee callback stays the fixed 
 	expect(KeetaNet.lib.Error.isInstance(voteExists) ? voteExists.code : voteExists).toBe('LEDGER_SUCCESSOR_VOTE_EXISTS');
 
 	/* The real fee callback runs to completion; then that error is thrown from it */
-	const realTransmit = KeetaNet.Client.prototype.transmit.bind(harness.env.client);
-	let feeBlockMade = false;
-	const transmitErrors: unknown[] = [];
-	harness.transmitSpy.mockImplementationOnce(async function(blocks, options) {
-		const generateFeeBlock = options?.generateFeeBlock;
-		if (generateFeeBlock === undefined) {
-			throw(new Error('internal error: no fee callback'));
-		}
-
-		try {
-			return(await realTransmit(blocks, {
-				...options,
-				generateFeeBlock: async function(staple, feeOptions) {
-					await generateFeeBlock(staple, feeOptions);
-					feeBlockMade = true;
-					throw(voteExists);
-				}
-			}));
-		} catch (error) {
-			transmitErrors.push(error);
-			throw(error);
-		}
+	const intercepted = interceptFeeBlock(harness, async function() {
+		throw(voteExists);
 	});
+	const transmitErrors = intercepted.errors;
 	const pendingSpy = vi.spyOn(harness.env.client, 'getPendingBlock');
 
 	let response: { status: number; json: unknown; text: string; };
@@ -2123,7 +1977,7 @@ test('T31e: LEDGER_SUCCESSOR_VOTE_EXISTS after the fee callback stays the fixed 
 	}
 	expectInternalError(response);
 	expect(response.text).not.toContain('LEDGER_SUCCESSOR_VOTE_EXISTS');
-	expect(feeBlockMade).toBe(true);
+	expect(intercepted.feeAccount()).toBe(keyOf(payer));
 	/* The server saw that very error, after its fee callback was entered */
 	expect(transmitErrors).toHaveLength(1);
 	expect(transmitErrors[0]).toBe(voteExists);
@@ -2139,19 +1993,42 @@ test('T31e: LEDGER_SUCCESSOR_VOTE_EXISTS after the fee callback stays the fixed 
 	expect(next.json).toMatchObject({ feeAccount: keyOf(payer) });
 }, 60_000);
 
+type SettledResponses = Promise<PromiseSettledResult<{ status: number; json: unknown; text: string; }>[]>;
+
+/*
+ * Send a request while the only payer is held, and return once it waits
+ * for that payer: its quotes are in and the next tick has run
+ */
+async function startQueuedRequest(harness: SponsorEnv, server: KeetaNetFeeSponsorAnchorHTTPServer, account: Account, snapshot: string[]): Promise<{ outcome: SettledResponses; settled: () => boolean; }> {
+	const quoteSpy = vi.spyOn(harness.env.client, 'getVoteQuotes');
+	let settled = false;
+	const outcome = Promise.allSettled([sponsorRequest(server, account, snapshot).finally(function() {
+		settled = true;
+	})]);
+	try {
+		await waitUntil(function() {
+			return(quoteSpy.mock.results.length >= 1);
+		}, 'the quotes of the queued request');
+		await quoteSpy.mock.results[0]?.value;
+		await new Promise<void>(function(resolve) {
+			setImmediate(resolve);
+		});
+	} finally {
+		quoteSpy.mockRestore();
+	}
+
+	return({
+		outcome,
+		settled: function() {
+			return(settled);
+		}
+	});
+}
+
 test('T32a: a request beyond the queue limit is a 503 busy at once and publishes nothing', async function() {
 	const harness = await makeEnv();
 	const payer = await harness.newPayer();
-	const users: { account: Account; snapshot: string[]; }[] = [];
-	for (let index = 0; index < 3; index++) {
-		const user = await harness.newUser();
-		users.push({ account: user.account, snapshot: await harness.sendSnapshot(user.userClient, newAccount()) });
-	}
-	const [first, second, third] = users;
-	if (first === undefined || second === undefined || third === undefined) {
-		throw(new Error('internal error: missing users'));
-	}
-
+	const [first, second, third] = [await newRequest(harness, newAccount()), await newRequest(harness, newAccount()), await newRequest(harness, newAccount())];
 	const { config } = sponsorConfig(harness, { payers: [payer] });
 	config.feeSponsor.maxQueueLength = 1;
 	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
@@ -2159,26 +2036,13 @@ test('T32a: a request beyond the queue limit is a 503 busy at once and publishes
 	const thirdBefore = await harness.ledgerState([third.account]);
 
 	const held = holdNextPublish(harness);
-	const outcomes: Promise<PromiseSettledResult<{ status: number; json: unknown; text: string; }>[]>[] = [];
+	const outcomes: SettledResponses[] = [];
 	try {
 		outcomes.push(Promise.allSettled([sponsorRequest(server, first.account, first.snapshot)]));
 		await within(held.entered, 30_000, 'the first publish to start');
 
-		/* The second request waits for the payer once its quotes are in */
-		const quoteSpy = vi.spyOn(harness.env.client, 'getVoteQuotes');
-		try {
-			outcomes.push(Promise.allSettled([sponsorRequest(server, second.account, second.snapshot)]));
-			await waitUntil(function() {
-				return(quoteSpy.mock.results.length >= 1);
-			}, 'the quotes of the second request');
-			await quoteSpy.mock.results[0]?.value;
-			await new Promise<void>(function(resolve) {
-				setImmediate(resolve);
-			});
-		} finally {
-			quoteSpy.mockRestore();
-		}
-
+		/* The second request waits for the payer; the third would have to wait as well */
+		outcomes.push((await startQueuedRequest(harness, server, second.account, second.snapshot)).outcome);
 		expectUnavailable(await sponsorRequest(server, third.account, third.snapshot), 'busy');
 	} finally {
 		held.open();
@@ -2207,7 +2071,7 @@ test('T32b: a request that waits for a payer past maxPreVoteMs is a 503 busy and
 	const secondBefore = await harness.ledgerState([second.account]);
 
 	const held = holdNextPublish(harness);
-	let firstOutcome: Promise<PromiseSettledResult<{ status: number; json: unknown; text: string; }>[]>;
+	let firstOutcome: SettledResponses;
 	let waited: { status: number; json: unknown; text: string; };
 	let elapsed: number;
 	let settledWhileQueued = true;
@@ -2215,28 +2079,12 @@ test('T32b: a request that waits for a payer past maxPreVoteMs is a 503 busy and
 		firstOutcome = Promise.allSettled([sponsorRequest(server, first.account, firstSnapshot)]);
 		await within(held.entered, 30_000, 'the first publish to start');
 
-		/* The second request is in the queue once its quotes are in */
-		const quoteSpy = vi.spyOn(harness.env.client, 'getVoteQuotes');
-		let secondSettled = false;
+		/* The second request waits in the queue */
 		const start = performance.now();
-		const secondRequest = sponsorRequest(server, second.account, secondSnapshot);
-		const secondOutcome = Promise.allSettled([secondRequest.finally(function() {
-			secondSettled = true;
-		})]);
-		try {
-			await waitUntil(function() {
-				return(quoteSpy.mock.results.length >= 1);
-			}, 'the quotes of the second request');
-			await quoteSpy.mock.results[0]?.value;
-			await new Promise<void>(function(resolve) {
-				setImmediate(resolve);
-			});
-			settledWhileQueued = secondSettled;
-		} finally {
-			quoteSpy.mockRestore();
-		}
+		const queued = await startQueuedRequest(harness, server, second.account, secondSnapshot);
+		settledWhileQueued = queued.settled();
 
-		const [secondResult] = await secondOutcome;
+		const [secondResult] = await queued.outcome;
 		elapsed = performance.now() - start;
 		if (secondResult?.status !== 'fulfilled') {
 			throw(new Error('internal error: the second request failed'));
@@ -2324,10 +2172,6 @@ test('T32d: a request held up in the last read before the publish is a 503 busy;
 	expect(again.json).toMatchObject({ feeAccount: keyOf(payer) });
 }, 60_000);
 
-function blocksHashOf(response: { json: unknown; }): string {
-	return(typeof response.json === 'object' && response.json !== null && 'blocksHash' in response.json ? String(response.json.blocksHash) : '');
-}
-
 test('T33a: the hook gets the amounts of the fee block', async function() {
 	const harness = await makeEnv({ fee: 5n });
 	const payer = await harness.newPayer();
@@ -2378,32 +2222,6 @@ test('T33a: the hook gets the amounts of the fee block', async function() {
 		fees: [{ token: keyOf(other), amount: 3n }]
 	}]);
 	expect(await harness.env.client.getBalance(otherPayer, other)).toBe(97n);
-}, 60_000);
-
-test('T33b: without a fee the record names no payer and no amounts', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newPayer();
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	const records: KeetaFeeSponsorAnchorPublishRecord[] = [];
-	const { config } = sponsorConfig(harness, { payers: [payer] });
-	config.feeSponsor.onPublished = function(record) {
-		records.push(record);
-	};
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(config);
-	await server.start();
-	harness.env.fees.disable();
-	const snapshot = await harness.sendSnapshot(user.userClient, recipient);
-
-	const response = await sponsorRequest(server, user.account, snapshot);
-	expect(response.status).toBe(200);
-	expect(records).toEqual([{
-		account: keyOf(user.account),
-		blockHashes: hashesOf(snapshot),
-		blocksHash: blocksHashOf(response),
-		feeAccount: null,
-		fees: []
-	}]);
 }, 60_000);
 
 test('T33c: a hook that throws, rejects, never settles or changes its record changes nothing', async function() {
@@ -2611,8 +2429,7 @@ test('T37: with requireCertificateChain, only an account with a certificate of a
 	const trustedSnapshot = await harness.sendSnapshot(trusted.userClient, recipient);
 	const payerBefore = await harness.balance(payer);
 	const accepted = await sponsorRequest(server, trusted.account, trustedSnapshot);
-	expect(accepted.status).toBe(200);
-	expect(accepted.json).toMatchObject({ ok: true, published: true, feeAccount: keyOf(payer) });
+	expectPublished(accepted, payer);
 	expect(await harness.balance(payer)).toBe(payerBefore - 1n);
 	expect(policyCalls).toHaveLength(1);
 
@@ -2647,8 +2464,7 @@ test('T37: with requireCertificateChain, only an account with a certificate of a
 	expect((await harness.env.client.getHeadBlock(user.account))?.hash.toString()).toBe(certificateBlock.hash.toString());
 
 	const second = await post(url, wire);
-	expect(second.status).toBe(200);
-	expect(second.json).toMatchObject({ ok: true, published: true, feeAccount: keyOf(payer) });
+	expectPublished(second, payer);
 
 	expectUserError(await post(url, wire), /nonce was already used/);
 	expect(policyCalls).toHaveLength(2);

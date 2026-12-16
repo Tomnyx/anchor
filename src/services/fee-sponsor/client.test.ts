@@ -193,6 +193,89 @@ async function within<T>(promise: Promise<T>, ms: number, label: string): Promis
 	}
 }
 
+async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		const result = await promise;
+		return({ unexpectedResult: result });
+	} catch (error) {
+		return(error);
+	}
+}
+
+type Harness = Awaited<ReturnType<typeof makeEnv>>;
+
+/* A sponsor that refuses every request, published under `root` as "bank"; stopped when disposed */
+async function refusingSponsor(harness: Harness): Promise<{ root: Account; payer: Account; [Symbol.asyncDispose]: () => Promise<void>; }> {
+	const payer = await harness.newFunded();
+	const server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], {
+		isSponsored: async function() {
+			return(false);
+		}
+	}));
+	await server.start();
+	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
+	return({
+		root,
+		payer,
+		[Symbol.asyncDispose]: async function() {
+			await server[Symbol.asyncDispose]();
+		}
+	});
+}
+
+/*
+ * A proxy in front of a real sponsor. It forwards the request, waits for
+ * the sponsor's answer, and then treats the client as `respond` says.
+ */
+async function proxiedSponsor(harness: Harness, payer: Account, respond: (sponsorStatus: number, response: http.ServerResponse) => void): Promise<{ root: Account; events: string[]; [Symbol.asyncDispose]: () => Promise<void>; }> {
+	const events: string[] = [];
+	let sponsorPort = 0;
+	const proxy = await startStub(async function(body, response) {
+		const forwarded = await fetch(`http://localhost:${sponsorPort}/api/sponsor`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body
+		});
+		await forwarded.text();
+		events.push(`sponsor-answered:${forwarded.status}`);
+		respond(forwarded.status, response);
+	});
+
+	const server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], { url: proxy.url }));
+	await server.start();
+	sponsorPort = server.port;
+	const root = await harness.publishRoot({ proxied: await server.serviceMetadata() });
+
+	return({
+		root,
+		events,
+		[Symbol.asyncDispose]: async function() {
+			await proxy[Symbol.asyncDispose]();
+			await server[Symbol.asyncDispose]();
+		}
+	});
+}
+
+/* The getVoteStaple calls made while `run` runs: how many for `hash`, and the hashes of all of them */
+async function lookupsDuring<T>(harness: Harness, hash: string, run: () => Promise<T>): Promise<{ value: T; lookups: number; hashes: string[]; }> {
+	const spy = vi.spyOn(harness.env.client, 'getVoteStaple');
+	try {
+		const value = await run();
+		const hashes = spy.mock.calls.map(function([called]) {
+			return(String(called));
+		});
+		return({
+			value,
+			lookups: hashes.filter(function(called) {
+				return(called === hash);
+			}).length,
+			hashes
+		});
+	} finally {
+		spy.mockRestore();
+	}
+}
+
 /**
  * Record the answers to requests made with `fetch` to the given URLs: the
  * status and the refusal reason, if any
@@ -233,107 +316,58 @@ function recordSponsorAnswers(urls: string[]): { list: { url: string; status: nu
 	});
 }
 
-async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
-	try {
-		const result = await promise;
-		return({ unexpectedResult: result });
-	} catch (error) {
-		return(error);
-	}
-}
-
-test('T7: end to end through the resolver, with a builder', async function() {
+test('T7: end to end through the resolver, with a builder and with a list of blocks that the caller empties right after the call', async function() {
 	const harness = await makeEnv();
 	const payer = await harness.newFunded();
-	const user = await harness.newUser();
 	const recipient = newAccount();
 	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer]));
 	await server.start();
 	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
 
-	const client = new FeeSponsor.Client(user.userClient, { root });
-	const builder = user.userClient.initBuilder();
-	builder.send(recipient, AMOUNT, harness.base);
+	for (const input of ['builder', 'list'] as const) {
+		const user = await harness.newUser();
+		const client = new FeeSponsor.Client(user.userClient, { root });
+		const before = await harness.ledgerState([user.account, payer, recipient]);
 
-	const before = await harness.ledgerState([user.account, payer, recipient]);
-	const result = await client.sponsor(builder);
-
-	expect(result.paidBy).toBe('sponsor');
-	expect(result.feeAccount?.comparePublicKey(payer)).toBe(true);
-	const staple = await harness.env.client.getVoteStaple(result.blocks[0]?.hash ?? '');
-	expect(result.blocksHash).toBe(staple?.blocksHash.toString());
-
-	const after = await harness.ledgerState([user.account, payer, recipient]);
-	expect(after[0]?.balance).toBe((before[0]?.balance ?? 0n) - AMOUNT);
-	expect(after[1]?.balance).toBe((before[1]?.balance ?? 0n) - 1n);
-	expect(after[2]?.balance).toBe((before[2]?.balance ?? 0n) + AMOUNT);
-}, 60_000);
-
-test('T12: with a list of blocks that the caller empties right after the call', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newFunded();
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer]));
-	await server.start();
-	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
-
-	const client = new FeeSponsor.Client(user.userClient, { root });
-	const blocks = await harness.sendBlocks(user.userClient, recipient);
-	const submittedHashes = blocks.map(function(block) {
-		return(block.hash.toString());
-	});
-
-	const before = await harness.ledgerState([user.account, payer, recipient]);
-	const pending = client.sponsor(blocks);
-	blocks.splice(0);
-	const result = await pending;
-
-	expect(result.paidBy).toBe('sponsor');
-	expect(result.feeAccount?.comparePublicKey(payer)).toBe(true);
-	expect(result.blocks.map(function(block) {
-		return(block.hash.toString());
-	})).toEqual(submittedHashes);
-	expect(result.blocks.some(function(block) {
-		return(block.purpose === KeetaNet.lib.Block.Purpose.FEE);
-	})).toBe(false);
-	const staple = await harness.env.client.getVoteStaple(submittedHashes[0] ?? '');
-	expect(result.blocksHash).toBe(staple?.blocksHash.toString());
-
-	const after = await harness.ledgerState([user.account, payer, recipient]);
-	expect(after[0]?.balance).toBe((before[0]?.balance ?? 0n) - AMOUNT);
-	expect(after[1]?.balance).toBe((before[1]?.balance ?? 0n) - 1n);
-	expect(after[2]?.balance).toBe((before[2]?.balance ?? 0n) + AMOUNT);
-}, 60_000);
-
-test('T13: a refusal without the fallback rejects with the refusal and publishes nothing', async function() {
-	const harness = await makeEnv();
-	const payer = await harness.newFunded();
-	const user = await harness.newUser();
-	const recipient = newAccount();
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], {
-		isSponsored: async function() {
-			return(false);
+		let result: Awaited<ReturnType<typeof client.sponsor>>;
+		let submitted: string[] | undefined;
+		if (input === 'builder') {
+			const builder = user.userClient.initBuilder();
+			builder.send(recipient, AMOUNT, harness.base);
+			result = await client.sponsor(builder);
+		} else {
+			const blocks = await harness.sendBlocks(user.userClient, recipient);
+			submitted = blocks.map(function(block) {
+				return(block.hash.toString());
+			});
+			const pending = client.sponsor(blocks);
+			blocks.splice(0);
+			result = await pending;
 		}
-	}));
-	await server.start();
-	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
 
-	const client = new FeeSponsor.Client(user.userClient, { root });
-	const blocks = await harness.sendBlocks(user.userClient, recipient);
-	const before = await harness.ledgerState([user.account, payer, recipient]);
-	const selfPay = vi.spyOn(user.userClient, 'transmit');
+		expect({ input, paidBy: result.paidBy }).toEqual({ input, paidBy: 'sponsor' });
+		expect(result.feeAccount?.comparePublicKey(payer)).toBe(true);
+		const hashes = result.blocks.map(function(block) {
+			return(block.hash.toString());
+		});
+		expect(hashes).toHaveLength(1);
+		if (submitted !== undefined) {
+			expect(hashes).toEqual(submitted);
+		}
+		expect(result.blocks.some(function(block) {
+			return(block.purpose === KeetaNet.lib.Block.Purpose.FEE);
+		})).toBe(false);
+		const staple = await harness.env.client.getVoteStaple(hashes[0] ?? '');
+		expect(result.blocksHash).toBe(staple?.blocksHash.toString());
 
-	const error = await rejectionOf(client.sponsor(blocks));
-	expect(Errors.Refused.isInstance(error)).toBe(true);
-	expect(error).toMatchObject({ reason: 'not-sponsored' });
-
-	expect(selfPay).toHaveBeenCalledTimes(0);
-	expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(before);
-	expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
+		const after = await harness.ledgerState([user.account, payer, recipient]);
+		expect(after[0]?.balance).toBe((before[0]?.balance ?? 0n) - AMOUNT);
+		expect(after[1]?.balance).toBe((before[1]?.balance ?? 0n) - 1n);
+		expect(after[2]?.balance).toBe((before[2]?.balance ?? 0n) + AMOUNT);
+	}
 }, 60_000);
 
-test('T14: after a refusal, for either reason, the fallback publishes the same blocks self-paid', async function() {
+test('T14: a refusal, for either reason, is thrown as it is without the fallback, and nothing is published; with the fallback the same blocks are published self-paid', async function() {
 	const harness = await makeEnv();
 	harness.env.fees.setAmount(5n);
 	const payerA = await harness.newFunded();
@@ -357,18 +391,13 @@ test('T14: after a refusal, for either reason, the fallback publishes the same b
 		'over-budget': new URL('/api/sponsor', overBudget.url).toString()
 	};
 
-	const expectedReasons: { [providerID: string]: string; } = {
-		'not-sponsored': 'not-sponsored',
-		'over-budget': 'fee-over-budget'
-	};
-
-	for (const providerID of ['not-sponsored', 'over-budget']) {
+	for (const [providerID, reason] of [['not-sponsored', 'not-sponsored'], ['over-budget', 'fee-over-budget']] as const) {
 		const user = await harness.newUser();
 		const client = new FeeSponsor.Client(user.userClient, { root });
 		const blocks = await harness.sendBlocks(user.userClient, recipient);
 		const before = await harness.ledgerState([user.account, payerA, payerB, recipient]);
 
-		/* No lock on the account at the moment the self-paid publish starts */
+		/* Records whether the account holds a vote at the moment a self-paid publish starts */
 		const realTransmit = user.userClient.transmit.bind(user.userClient);
 		const pendingAtSelfPay: unknown[] = [];
 		const selfPay = vi.spyOn(user.userClient, 'transmit').mockImplementation(async function(transmitBlocks, options) {
@@ -376,6 +405,15 @@ test('T14: after a refusal, for either reason, the fallback publishes the same b
 			return(await realTransmit(transmitBlocks, options));
 		});
 
+		/* Without the fallback: the refusal of the chosen provider, and nothing happened */
+		const error = await rejectionOf(client.sponsor(blocks, { providerID }));
+		expect({ providerID, refused: Errors.Refused.isInstance(error) }).toEqual({ providerID, refused: true });
+		expect(error).toMatchObject({ reason });
+		expect(selfPay).toHaveBeenCalledTimes(0);
+		expect(await harness.ledgerState([user.account, payerA, payerB, recipient])).toEqual(before);
+		expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
+
+		/* With the fallback: only the chosen provider is asked, once, and it refuses for its own reason; then one self-paid publish, without a lock, with the quotes that were checked */
 		const answers = recordSponsorAnswers(Object.values(sponsorURLs));
 		let result: Awaited<ReturnType<typeof client.sponsor>>;
 		try {
@@ -383,12 +421,9 @@ test('T14: after a refusal, for either reason, the fallback publishes the same b
 		} finally {
 			answers.stop();
 		}
-
-		/* Only the chosen provider was asked, once, and it refused for its own reason */
-		expect(answers.list).toEqual([{ url: sponsorURLs[providerID], status: 403, reason: expectedReasons[providerID] }]);
+		expect(answers.list).toEqual([{ url: sponsorURLs[providerID], status: 403, reason }]);
 		expect(selfPay).toHaveBeenCalledTimes(1);
 		expect(pendingAtSelfPay).toEqual([null]);
-		/* T35i: the self-paid publish gets the quotes that were checked */
 		expect(selfPay.mock.calls[0]?.[1]?.quotes?.length ?? 0).toBeGreaterThan(0);
 		selfPay.mockRestore();
 
@@ -460,77 +495,43 @@ test('T14b: a sponsor that refuses after it left a vote makes the fallback repor
 	expect(await harness.balance(recipient)).toBe((before[1]?.balance ?? 0n) + AMOUNT);
 }, 60_000);
 
-test('T15a: a sponsor that does not answer in time and publishes nothing', async function() {
+test.each([false, true])('T15a: a sponsor that does not answer in time and publishes nothing is an unknown outcome, without a self-paid publish (fallbackToSelfPay %s)', async function(fallbackToSelfPay) {
 	const harness = await makeEnv();
 	const payer = await harness.newFunded();
+	const user = await harness.newUser();
 	const recipient = newAccount();
 
-	function slowSponsor(): { gate: Deferred<boolean>; returned: Deferred<void>; server: KeetaNetFeeSponsorAnchorHTTPServer; } {
-		const gate = deferred<boolean>();
-		const returned = deferred();
-		const server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], {
-			isSponsored: async function() {
-				const allowed = await gate.promise;
-				returned.resolve();
-				return(allowed);
-			}
-		}));
-		return({ gate, returned, server });
-	}
+	const gate = deferred<boolean>();
+	const returned = deferred();
+	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], {
+		isSponsored: async function() {
+			const allowed = await gate.promise;
+			returned.resolve();
+			return(allowed);
+		}
+	}));
+	await server.start();
+	const root = await harness.publishRoot({ slow: await server.serviceMetadata() });
 
-	const first = slowSponsor();
-	const second = slowSponsor();
-	await using firstServer = first.server;
-	await using secondServer = second.server;
-	await firstServer.start();
-	await secondServer.start();
-	const root = await harness.publishRoot({
-		first: await firstServer.serviceMetadata(),
-		second: await secondServer.serviceMetadata()
-	});
-
-	/* Without the fallback: the outcome is unknown, and nothing happens */
-	const userA = await harness.newUser();
-	const clientA = new FeeSponsor.Client(userA.userClient, { root });
-	const blocksA = await harness.sendBlocks(userA.userClient, recipient);
-	const beforeA = await harness.ledgerState([userA.account, payer, recipient]);
-	const selfPayA = vi.spyOn(userA.userClient, 'transmit');
+	const client = new FeeSponsor.Client(user.userClient, { root });
+	const blocks = await harness.sendBlocks(user.userClient, recipient);
+	const before = await harness.ledgerState([user.account, payer, recipient]);
+	const selfPay = vi.spyOn(user.userClient, 'transmit');
 
 	/* The policy is released whatever happens, and the server is awaited before the checks */
 	let error: unknown;
 	try {
-		error = await rejectionOf(clientA.sponsor(blocksA, { providerID: 'first', timeoutMs: 500 }));
+		error = await rejectionOf(client.sponsor(blocks, { timeoutMs: 500, fallbackToSelfPay }));
 	} finally {
-		first.gate.resolve(false);
+		gate.resolve(false);
 	}
-	await within(first.returned.promise, 30_000, 'the first policy to return');
-	await firstServer.stop();
+	await within(returned.promise, 30_000, 'the policy to return');
+	await server.stop();
 
 	expect(error).toBeInstanceOf(KeetaFeeSponsorAnchorOutcomeUnknownError);
-	expect(selfPayA).toHaveBeenCalledTimes(0);
-	expect(await harness.ledgerState([userA.account, payer, recipient])).toEqual(beforeA);
-	expect(await harness.env.client.getPendingBlock(userA.account)).toBeNull();
-
-	/* With the fallback: still an unknown outcome, and no self-paid publish, because the sponsor may still publish */
-	const userB = await harness.newUser();
-	const clientB = new FeeSponsor.Client(userB.userClient, { root });
-	const blocksB = await harness.sendBlocks(userB.userClient, recipient);
-	const beforeB = await harness.ledgerState([userB.account, payer, recipient]);
-	const selfPayB = vi.spyOn(userB.userClient, 'transmit');
-
-	let errorB: unknown;
-	try {
-		errorB = await rejectionOf(clientB.sponsor(blocksB, { providerID: 'second', timeoutMs: 500, fallbackToSelfPay: true }));
-	} finally {
-		second.gate.resolve(false);
-	}
-	await within(second.returned.promise, 30_000, 'the second policy to return');
-	await secondServer.stop();
-
-	expect(errorB).toBeInstanceOf(KeetaFeeSponsorAnchorOutcomeUnknownError);
-	expect(selfPayB).toHaveBeenCalledTimes(0);
-	expect(await harness.ledgerState([userB.account, payer, recipient])).toEqual(beforeB);
-	expect(await harness.env.client.getPendingBlock(userB.account)).toBeNull();
+	expect(selfPay).toHaveBeenCalledTimes(0);
+	expect(await harness.ledgerState([user.account, payer, recipient])).toEqual(before);
+	expect(await harness.env.client.getPendingBlock(user.account)).toBeNull();
 }, 60_000);
 
 test('T15b: a lost answer after the sponsor published is found by the ledger lookup, without a self-paid publish', async function() {
@@ -538,40 +539,24 @@ test('T15b: a lost answer after the sponsor published is found by the ledger loo
 	const payer = await harness.newFunded();
 	const user = await harness.newUser();
 	const recipient = newAccount();
-	const events: string[] = [];
-
-	/* A proxy that forwards to the sponsor, waits for its answer, and never answers the client */
-	let sponsorPort = 0;
-	await using proxy = await startStub(async function(body) {
-		const forwarded = await fetch(`http://localhost:${sponsorPort}/api/sponsor`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body
-		});
-		await forwarded.text();
-		events.push(`sponsor-answered:${forwarded.status}`);
+	await using proxied = await proxiedSponsor(harness, payer, function() {
 		/* The response to the client is never written */
 	});
 
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], { url: proxy.url }));
-	await server.start();
-	sponsorPort = server.port;
-	const root = await harness.publishRoot({ proxied: await server.serviceMetadata() });
-
-	const client = new FeeSponsor.Client(user.userClient, { root });
+	const client = new FeeSponsor.Client(user.userClient, { root: proxied.root });
 	const blocks = await harness.sendBlocks(user.userClient, recipient);
 	const before = await harness.ledgerState([user.account, payer, recipient]);
 
 	const realTransmit = user.userClient.transmit.bind(user.userClient);
 	vi.spyOn(user.userClient, 'transmit').mockImplementation(async function(transmitBlocks, options) {
-		events.push('self-transmit');
+		proxied.events.push('self-transmit');
 		return(await realTransmit(transmitBlocks, options));
 	});
 
 	const result = await client.sponsor(blocks, { timeoutMs: 2_000, fallbackToSelfPay: true });
 
 	/* The sponsor answered the proxy; the client found the staple without publishing itself */
-	expect(events).toEqual(['sponsor-answered:200']);
+	expect(proxied.events).toEqual(['sponsor-answered:200']);
 	expect(result.paidBy).toBe('sponsor');
 	expect(result.feeAccount?.comparePublicKey(payer)).toBe(true);
 
@@ -594,79 +579,64 @@ test('T16: every other answer or failure rejects and never falls back', async fu
 		answer(response, 200, JSON.stringify({ ok: true, published: true, blocksHash: 'AA', feeAccount: null }));
 	});
 
-	type StubMode = 'refusal-500' | 'unknown-reason' | 'certificate' | 'malformed' | 'not-ok' | 'redirect' |
-		'refusal-published-true' | 'refusal-without-published' | 'constructor-name' | 'bad-fee-account' | 'stalled-500' |
-		'unavailable-500' | 'unavailable-403' | 'refusal-503' | 'unavailable-unknown-reason' | 'unavailable-published-true';
-	let mode: StubMode = 'refusal-500';
-	let stubHits = 0;
-	const refusalBody = new Errors.Refused({ reason: 'not-sponsored' }).asErrorResponse('application/json').error;
-	const refusalJSON: unknown = JSON.parse(refusalBody);
-	if (typeof refusalJSON !== 'object' || refusalJSON === null) {
-		throw(new Error('internal error: refusal body is not an object'));
+	const refusal: unknown = JSON.parse(new Errors.Refused({ reason: 'not-sponsored' }).asErrorResponse('application/json').error);
+	const unavailable: unknown = JSON.parse(new Errors.Unavailable({ reason: 'no-payer' }).asErrorResponse('application/json').error);
+	const certificate: unknown = JSON.parse(new KeetaAnchorCertificateRequiredError({ acceptedIssuers: [], kind: 'untrusted' }).asErrorResponse('application/json').error);
+	if (typeof refusal !== 'object' || refusal === null || typeof unavailable !== 'object' || unavailable === null) {
+		throw(new Error('internal error: an error body is not an object'));
 	}
-	const unavailableBody = new Errors.Unavailable({ reason: 'no-payer' }).asErrorResponse('application/json').error;
-	const unavailableJSON: unknown = JSON.parse(unavailableBody);
-	if (typeof unavailableJSON !== 'object' || unavailableJSON === null) {
-		throw(new Error('internal error: unavailable body is not an object'));
-	}
-	await using stub = await startStub(async function(_ignore_body, response) {
-		stubHits++;
-		switch (mode) {
-			case 'unavailable-500':
-				answer(response, 500, unavailableBody);
-				return;
-			case 'unavailable-403':
-				answer(response, 403, unavailableBody);
-				return;
-			case 'refusal-503':
-				answer(response, 503, refusalBody);
-				return;
-			case 'unavailable-unknown-reason':
-				answer(response, 503, JSON.stringify({ ...unavailableJSON, reason: 'because' }));
-				return;
-			case 'unavailable-published-true':
-				answer(response, 503, JSON.stringify({ ...unavailableJSON, published: true }));
-				return;
-			case 'refusal-published-true':
-				answer(response, 403, JSON.stringify({ ...refusalJSON, published: true }));
-				return;
-			case 'refusal-without-published':
-				answer(response, 403, JSON.stringify({ ...refusalJSON, published: undefined }));
-				return;
-			case 'constructor-name':
-				/* Would select an inherited property of the shared error class lookup */
-				answer(response, 403, JSON.stringify({
-					...refusalJSON,
-					name: 'constructor',
-					KeetaFeeSponsorAnchorRefusedErrorObjectTypeID: 'fa9ff5c8-27e2-48df-817d-c9e3dc72d215'
-				}));
-				return;
-			case 'bad-fee-account':
-				answer(response, 200, JSON.stringify({ ok: true, published: true, blocksHash: 'AA', feeAccount: 'not-an-account' }));
-				return;
-			case 'stalled-500':
-				/* The status line and part of the body arrive; the rest never does */
+	const success = { ok: true, published: true, blocksHash: 'AA', feeAccount: null };
+	const UNEXPECTED = 'Unexpected answer from the fee sponsor';
+	const MAY_BE_LOCKED = 'The blocks may have been published, or the account may be locked. Check with getVoteStaple(blockHash)';
+
+	/*
+	 * What the sponsor answers, what the client must report (part of the
+	 * message, or the class), and how often it looks at the ledger first:
+	 * once after a server error, a transport failure or a body that did
+	 * not arrive, otherwise never
+	 */
+	type Expected = string | (new (...args: never[]) => Error);
+	const answers: { name: string; status: number; body?: unknown; write?: (response: http.ServerResponse) => void; timeoutMs?: number; expected: Expected; lookups: number; }[] = [
+		/* A typed "not published" body with the wrong status, or not exactly typed */
+		{ name: 'refusal with status 500', status: 500, body: refusal, expected: `${UNEXPECTED} (HTTP 500). ${MAY_BE_LOCKED}`, lookups: 1 },
+		{ name: 'refusal with status 503', status: 503, body: refusal, expected: `${UNEXPECTED} (HTTP 503)`, lookups: 1 },
+		{ name: 'refusal with an unknown reason', status: 403, body: { ...refusal, reason: 'because' }, expected: `${UNEXPECTED} (HTTP 403)`, lookups: 0 },
+		{ name: 'refusal that says published', status: 403, body: { ...refusal, published: true }, expected: `${UNEXPECTED} (HTTP 403)`, lookups: 0 },
+		{ name: 'refusal without published', status: 403, body: { ...refusal, published: undefined }, expected: `${UNEXPECTED} (HTTP 403)`, lookups: 0 },
+		/* Would select an inherited property of the shared error class lookup */
+		{ name: 'refusal named constructor', status: 403, body: { ...refusal, name: 'constructor', KeetaFeeSponsorAnchorRefusedErrorObjectTypeID: 'fa9ff5c8-27e2-48df-817d-c9e3dc72d215' }, expected: `${UNEXPECTED} (HTTP 403)`, lookups: 0 },
+		{ name: 'unavailable with status 500', status: 500, body: unavailable, expected: `${UNEXPECTED} (HTTP 500). ${MAY_BE_LOCKED}`, lookups: 1 },
+		{ name: 'unavailable with status 403', status: 403, body: unavailable, expected: `${UNEXPECTED} (HTTP 403)`, lookups: 0 },
+		{ name: 'unavailable with an unknown reason', status: 503, body: { ...unavailable, reason: 'because' }, expected: `${UNEXPECTED} (HTTP 503)`, lookups: 1 },
+		{ name: 'unavailable that says published', status: 503, body: { ...unavailable, published: true }, expected: `${UNEXPECTED} (HTTP 503)`, lookups: 1 },
+		/* Other answers */
+		{ name: 'certificate error', status: 403, body: certificate, expected: KeetaAnchorCertificateRequiredError, lookups: 0 },
+		{ name: 'malformed 403', status: 403, body: '{', expected: `${UNEXPECTED} (HTTP 403)`, lookups: 0 },
+		{ name: '200 that is not ok', status: 200, body: { ...success, ok: false }, expected: `${UNEXPECTED} (HTTP 200)`, lookups: 0 },
+		{ name: '200 whose fee account is not an account', status: 200, body: { ...success, feeAccount: 'not-an-account' }, expected: `${UNEXPECTED} (HTTP 200): feeAccount is not an account`, lookups: 0 },
+		{
+			name: '500 whose body stalls', status: 500, timeoutMs: 500, expected: `${UNEXPECTED} (HTTP 500): its body did not arrive in time. ${MAY_BE_LOCKED}`, lookups: 1,
+			write: function(response) {
 				response.writeHead(500, { 'Content-Type': 'application/json' });
 				response.write('{"ok":false,');
-				return;
-			case 'refusal-500':
-				answer(response, 500, refusalBody);
-				return;
-			case 'unknown-reason':
-				answer(response, 403, JSON.stringify({ ok: false, retryable: false, error: 'refused', name: 'KeetaFeeSponsorAnchorRefusedError', reason: 'because', published: false }));
-				return;
-			case 'certificate':
-				answer(response, 403, new KeetaAnchorCertificateRequiredError({ acceptedIssuers: [], kind: 'untrusted' }).asErrorResponse('application/json').error);
-				return;
-			case 'malformed':
-				answer(response, 403, '{');
-				return;
-			case 'not-ok':
-				answer(response, 200, JSON.stringify({ ok: false, published: true, blocksHash: 'AA', feeAccount: null }));
-				return;
-			case 'redirect':
+			}
+		},
+		{
+			name: 'redirect', status: 302, expected: TypeError, lookups: 1,
+			write: function(response) {
 				answer(response, 302, '', { 'Location': `${redirectTarget.url}/api/sponsor` });
-				return;
+			}
+		}
+	];
+
+	let current = answers[0];
+	let stubHits = 0;
+	await using stub = await startStub(async function(_ignore_body, response) {
+		stubHits++;
+		if (current?.write !== undefined) {
+			current.write(response);
+		} else {
+			answer(response, current?.status ?? 599, typeof current?.body === 'string' ? current.body : JSON.stringify(current?.body));
 		}
 	});
 
@@ -688,81 +658,67 @@ test('T16: every other answer or failure rejects and never falls back', async fu
 	await setResolverInfo(emptyRoot, harness.env.userClient, { version: 1, currencyMap: {}, services: {}});
 
 	const client = new FeeSponsor.Client(user.userClient, { root });
-	const clientWithoutProvider = new FeeSponsor.Client(user.userClient, { root: emptyRoot });
 	const blocks = await harness.sendBlocks(user.userClient, recipient);
 	const blocksOfOther = await harness.sendBlocks(other.userClient, recipient);
 	const before = await harness.ledgerState([user.account, other.account, recipient]);
 	const selfPay = vi.spyOn(user.userClient, 'transmit');
 	const stapleLookup = vi.spyOn(harness.env.client, 'getVoteStaple');
 
-	const outcomes: { [name: string]: unknown; } = {};
-	const lookups: { [name: string]: number; } = {};
-	async function outcomeOf(name: string, promise: Promise<unknown>): Promise<void> {
+	const results: { name: string; outcome: unknown; lookups: number; expected: Expected; expectedLookups: number; }[] = [];
+	async function outcomeOf(name: string, expected: Expected, expectedLookups: number, promise: Promise<unknown>): Promise<void> {
 		const lookupsBefore = stapleLookup.mock.calls.length;
-		outcomes[name] = await rejectionOf(promise);
-		lookups[name] = stapleLookup.mock.calls.length - lookupsBefore;
+		const outcome = await rejectionOf(promise);
+		results.push({ name, outcome, lookups: stapleLookup.mock.calls.length - lookupsBefore, expected, expectedLookups });
 	}
 
-	const stubModes = [
-		'refusal-500', 'unknown-reason', 'certificate', 'malformed', 'not-ok', 'redirect',
-		'refusal-published-true', 'refusal-without-published', 'constructor-name', 'bad-fee-account', 'stalled-500',
-		'unavailable-500', 'unavailable-403', 'refusal-503', 'unavailable-unknown-reason', 'unavailable-published-true'
-	] as const;
-	for (const stubMode of stubModes) {
-		mode = stubMode;
-		const timeoutMs = stubMode === 'stalled-500' ? 500 : 30_000;
-		await outcomeOf(stubMode, client.sponsor(blocks, { providerID: 'stub', fallbackToSelfPay: true, timeoutMs }));
+	for (const row of answers) {
+		current = row;
+		await outcomeOf(row.name, row.expected, row.lookups, client.sponsor(blocks, { providerID: 'stub', fallbackToSelfPay: true, timeoutMs: row.timeoutMs ?? 30_000 }));
 	}
-	await outcomeOf('closed-port', client.sponsor(blocks, { providerID: 'closed', fallbackToSelfPay: true }));
-	await outcomeOf('no-provider', clientWithoutProvider.sponsor(blocks, { fallbackToSelfPay: true }));
-	await outcomeOf('not-required', client.sponsor(blocks, { providerID: 'optional', fallbackToSelfPay: true }));
-	await outcomeOf('other-account', client.sponsor(blocksOfOther, { providerID: 'stub', fallbackToSelfPay: true }));
+	expect(stubHits).toBe(answers.length);
+
+	/* Failures before or instead of an answer */
+	await outcomeOf('closed port', TypeError, 1, client.sponsor(blocks, { providerID: 'closed', fallbackToSelfPay: true }));
+	await outcomeOf('no provider', 'No fee sponsor found', 0, new FeeSponsor.Client(user.userClient, { root: emptyRoot }).sponsor(blocks, { fallbackToSelfPay: true }));
+	await outcomeOf('authentication not required', 'must require keeta-account authentication', 0, client.sponsor(blocks, { providerID: 'optional', fallbackToSelfPay: true }));
+	await outcomeOf('blocks of another account', 'does not belong to the account of this client', 0, client.sponsor(blocksOfOther, { providerID: 'stub', fallbackToSelfPay: true }));
 	stapleLookup.mockRestore();
+	expect(stubHits).toBe(answers.length);
+	expect(redirectTargetHits).toBe(0);
 
-	for (const [name, outcome] of Object.entries(outcomes)) {
+	/* None is a result, and none is passed on as a typed "not published" answer */
+	for (const { name, outcome } of results) {
 		expect({ name, isError: outcome instanceof Error }).toEqual({ name, isError: true });
 		expect({ name, refusal: Errors.Refused.isInstance(outcome) }).toEqual({ name, refusal: false });
 		expect({ name, unavailable: Errors.Unavailable.isInstance(outcome) }).toEqual({ name, unavailable: false });
 	}
-	expect(stubHits).toBe(stubModes.length);
 
-	/* A server error and a transport failure each look at the ledger once before they are reported */
-	for (const name of ['refusal-500', 'stalled-500', 'closed-port']) {
-		expect({ name, lookups: lookups[name] }).toEqual({ name, lookups: 1 });
+	for (const { name, outcome, lookups, expected, expectedLookups } of results) {
+		if (typeof expected === 'string') {
+			expect(String(outcome), name).toContain(expected);
+		} else {
+			expect(outcome, name).toBeInstanceOf(expected);
+		}
+		expect({ name, lookups }).toEqual({ name, lookups: expectedLookups });
 	}
 
-	/* A typed "not published" body with the wrong status, or not exactly typed, is an unexpected answer */
-	expect(String(outcomes['unavailable-500'])).toContain('Unexpected answer from the fee sponsor (HTTP 500)');
-	expect(String(outcomes['unavailable-500'])).toContain('may be locked');
-	expect(String(outcomes['unavailable-403'])).toContain('Unexpected answer from the fee sponsor (HTTP 403)');
-	expect(String(outcomes['refusal-503'])).toContain('Unexpected answer from the fee sponsor (HTTP 503)');
-	expect(String(outcomes['unavailable-unknown-reason'])).toContain('Unexpected answer from the fee sponsor (HTTP 503)');
-	expect(String(outcomes['unavailable-published-true'])).toContain('Unexpected answer from the fee sponsor (HTTP 503)');
-	expect(String(outcomes['refusal-500'])).toContain('Unexpected answer from the fee sponsor (HTTP 500)');
-	/* A server error may come after the votes: the caller is told how to check and recover */
-	expect(String(outcomes['refusal-500'])).toContain('The blocks may have been published, or the account may be locked. Check with getVoteStaple(blockHash)');
-	expect(String(outcomes['stalled-500'])).toContain('userClient.recover(true)');
-	expect(String(outcomes['unknown-reason'])).not.toContain('may be locked');
-	expect(String(outcomes['unknown-reason'])).toContain('Unexpected answer from the fee sponsor (HTTP 403)');
-	expect(outcomes['certificate']).toBeInstanceOf(KeetaAnchorCertificateRequiredError);
-	expect(String(outcomes['malformed'])).toContain('Unexpected answer from the fee sponsor (HTTP 403)');
-	expect(String(outcomes['not-ok'])).toContain('Unexpected answer from the fee sponsor (HTTP 200)');
-	expect(outcomes['redirect']).toBeInstanceOf(TypeError);
-	expect(redirectTargetHits).toBe(0);
-	expect(String(outcomes['refusal-published-true'])).toContain('Unexpected answer from the fee sponsor (HTTP 403)');
-	expect(String(outcomes['refusal-without-published'])).toContain('Unexpected answer from the fee sponsor (HTTP 403)');
-	expect(String(outcomes['constructor-name'])).toContain('Unexpected answer from the fee sponsor (HTTP 403)');
-	expect(String(outcomes['bad-fee-account'])).toContain('Unexpected answer from the fee sponsor (HTTP 200): feeAccount is not an account');
-	expect(String(outcomes['stalled-500'])).toContain('Unexpected answer from the fee sponsor (HTTP 500): its body did not arrive in time');
-	expect(outcomes['stalled-500']).not.toBeInstanceOf(KeetaFeeSponsorAnchorOutcomeUnknownError);
+	/* A body that stalls is a server error the caller can check and recover from, not an unknown outcome */
+	const stalled = results.find(function(result) {
+		return(result.name === '500 whose body stalls');
+	});
+	expect(String(stalled?.outcome)).toContain('userClient.recover(true)');
+	expect(stalled?.outcome).not.toBeInstanceOf(KeetaFeeSponsorAnchorOutcomeUnknownError);
 
 	/* The refusal class itself refuses a body that does not say "not published" */
-	await expect(Errors.Refused.fromJSON({ ...refusalJSON, published: true })).rejects.toThrow('published must be false');
-	expect(Errors.Refused.isInstance(await Errors.Refused.fromJSON(refusalJSON))).toBe(true);
-	expect(outcomes['closed-port']).toBeInstanceOf(TypeError);
-	expect(String(outcomes['no-provider'])).toContain('No fee sponsor found');
-	expect(String(outcomes['not-required'])).toContain('must require keeta-account authentication');
-	expect(String(outcomes['other-account'])).toContain('does not belong to the account of this client');
+	await expect(Errors.Refused.fromJSON({ ...refusal, published: true })).rejects.toThrow('published must be false');
+	expect(Errors.Refused.isInstance(await Errors.Refused.fromJSON(refusal))).toBe(true);
+
+	/* Only a server error says that the account may be locked */
+	const unknownReason = results.find(function(result) {
+		return(result.name === 'refusal with an unknown reason');
+	});
+	expect(unknownReason).toBeDefined();
+	expect(String(unknownReason?.outcome)).not.toContain('may be locked');
 
 	expect(selfPay).toHaveBeenCalledTimes(0);
 	expect(await harness.ledgerState([user.account, other.account, recipient])).toEqual(before);
@@ -891,16 +847,10 @@ test('T16c: a 200 that names the caller as fee account is reported as self-paid'
 
 test('T26: a self-paid publish that does not report a publish, with the blocks not on the ledger, is an unknown outcome', async function() {
 	const harness = await makeEnv();
-	const payer = await harness.newFunded();
+	await using refusing = await refusingSponsor(harness);
+	const { root, payer } = refusing;
 	const user = await harness.newUser();
 	const recipient = newAccount();
-	await using server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], {
-		isSponsored: async function() {
-			return(false);
-		}
-	}));
-	await server.start();
-	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
 
 	/* A usable staple from a real publish of someone else, so only the flag is wrong */
 	const bystander = await harness.newUser();
@@ -947,27 +897,6 @@ test('T27: a timeout that is not a finite number above 0 is refused before anyth
 	expect(stubHits).toBe(0);
 	expect(selfPay).toHaveBeenCalledTimes(0);
 }, 60_000);
-
-type Harness = Awaited<ReturnType<typeof makeEnv>>;
-
-/* A sponsor that refuses every request, published under `root` as "bank"; stopped when disposed */
-async function refusingSponsor(harness: Harness): Promise<{ root: Account; payer: Account; [Symbol.asyncDispose]: () => Promise<void>; }> {
-	const payer = await harness.newFunded();
-	const server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], {
-		isSponsored: async function() {
-			return(false);
-		}
-	}));
-	await server.start();
-	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
-	return({
-		root,
-		payer,
-		[Symbol.asyncDispose]: async function() {
-			await server[Symbol.asyncDispose]();
-		}
-	});
-}
 
 /* Two chained blocks of a fresh account, each sending `amount`, made without the network */
 async function chainedSends(harness: Harness, account: Account, to: Account, amount: bigint): Promise<Block[]> {
@@ -1054,30 +983,49 @@ test('T30a: after a no-payer answer the fallback publishes self-paid; without it
 	expect(after[1]?.balance).toBe((before[1]?.balance ?? 0n) + AMOUNT);
 }, 60_000);
 
-test('T30b: after a busy or internal-error answer the fallback publishes self-paid; without it that answer is thrown', async function() {
+test('T30b: after a busy or internal-error answer the fallback publishes self-paid, and a user who cannot pay the fee is stopped by the same check; without the fallback that answer is thrown', async function() {
 	const harness = await makeEnv();
+	harness.env.fees.setAmount(3n);
 	const recipient = newAccount();
-	let reason: 'busy' | 'internal-error' = 'busy';
+
+	let stubReason: 'busy' | 'internal-error' = 'busy';
 	await using stub = await startStub(async function(_ignore_body, response) {
-		const unavailable = new Errors.Unavailable({ reason }).asErrorResponse('application/json');
+		const unavailable = new Errors.Unavailable({ reason: stubReason }).asErrorResponse('application/json');
 		answer(response, unavailable.statusCode, unavailable.error);
 	});
 	const root = await harness.publishRoot({ stub: stubEntry(`${stub.url}/api/sponsor`) });
 
-	for (const stubReason of ['busy', 'internal-error'] as const) {
-		reason = stubReason;
+	const providerID = 'stub';
+	for (const reason of ['busy', 'internal-error'] as const) {
+		stubReason = reason;
 
+		/* Without the fallback */
 		const userA = await harness.newUser();
-		const clientA = new FeeSponsor.Client(userA.userClient, { root });
-		const error = await rejectionOf(clientA.sponsor(await harness.sendBlocks(userA.userClient, recipient)));
-		expect(Errors.Unavailable.isInstance(error)).toBe(true);
-		expect(error).toMatchObject({ reason: stubReason });
+		const selfPayA = vi.spyOn(userA.userClient, 'transmit');
+		const error = await rejectionOf(new FeeSponsor.Client(userA.userClient, { root }).sponsor(await harness.sendBlocks(userA.userClient, recipient), { providerID }));
+		expect({ reason, unavailable: Errors.Unavailable.isInstance(error) }).toEqual({ reason, unavailable: true });
+		expect(error).toMatchObject({ reason, statusCode: 503, retryable: true });
+		expect(String(error)).not.toContain('may be locked');
+		expect(selfPayA).toHaveBeenCalledTimes(0);
+		expect(await harness.env.client.getPendingBlock(userA.account)).toBeNull();
 
+		/* With the fallback, a user who can pay */
 		const userB = await harness.newUser();
-		const clientB = new FeeSponsor.Client(userB.userClient, { root });
-		const result = await clientB.sponsor(await harness.sendBlocks(userB.userClient, recipient), { fallbackToSelfPay: true });
+		const before = await harness.balance(userB.account);
+		const result = await new FeeSponsor.Client(userB.userClient, { root }).sponsor(await harness.sendBlocks(userB.userClient, recipient), { providerID, fallbackToSelfPay: true });
 		expect(result.paidBy).toBe('self');
 		expect(result.feeAccount?.comparePublicKey(userB.account)).toBe(true);
+		expect(await harness.balance(userB.account)).toBe(before - AMOUNT - 3n);
+
+		/* With the fallback, a user who cannot pay the fee on top of the send */
+		const poor = await harness.newFunded(20n);
+		const poorClient = harness.clientFor(poor);
+		const selfPay = vi.spyOn(poorClient, 'transmit');
+		const poorError = await rejectionOf(new FeeSponsor.Client(poorClient, { root }).sponsor(await harness.sendBlocks(poorClient, recipient, 20n), { providerID, fallbackToSelfPay: true }));
+		expect({ reason, unavailable: Errors.Unavailable.isInstance(poorError) }).toEqual({ reason, unavailable: true });
+		expect(poorError).toMatchObject({ reason });
+		expect(selfPay).toHaveBeenCalledTimes(0);
+		expect(await harness.env.client.getPendingBlock(poor)).toBeNull();
 	}
 }, 60_000);
 
@@ -1219,17 +1167,13 @@ test('T35g: a read of the check that fails, or no quotes at all, stops the fallb
 		} else {
 			spy = vi.spyOn(harness.env.client, 'getVoteQuotes').mockResolvedValueOnce([]);
 		}
-		const stapleLookup = vi.spyOn(harness.env.client, 'getVoteStaple');
-
 		let error: unknown;
 		let lookups: string[];
 		try {
-			error = await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay: true }));
+			({ value: error, hashes: lookups } = await lookupsDuring(harness, '', async function() {
+				return(await rejectionOf(client.sponsor(blocks, { fallbackToSelfPay: true })));
+			}));
 		} finally {
-			lookups = stapleLookup.mock.calls.map(function([hash]) {
-				return(String(hash));
-			});
-			stapleLookup.mockRestore();
 			spy.mockRestore();
 		}
 
@@ -1299,39 +1243,6 @@ test('T34: a logger that always throws changes no outcome', async function() {
 	expect(await harness.env.client.getPendingBlock(poor)).toBeNull();
 }, 60_000);
 
-/*
- * A proxy in front of a real sponsor. It forwards the request, waits for
- * the sponsor's answer, and then treats the client as `respond` says.
- */
-async function proxiedSponsor(harness: Harness, payer: Account, respond: (sponsorStatus: number, response: http.ServerResponse) => void): Promise<{ root: Account; events: string[]; [Symbol.asyncDispose]: () => Promise<void>; }> {
-	const events: string[] = [];
-	let sponsorPort = 0;
-	const proxy = await startStub(async function(body, response) {
-		const forwarded = await fetch(`http://localhost:${sponsorPort}/api/sponsor`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body
-		});
-		await forwarded.text();
-		events.push(`sponsor-answered:${forwarded.status}`);
-		respond(forwarded.status, response);
-	});
-
-	const server = new KeetaNetFeeSponsorAnchorHTTPServer(harness.serverConfig([payer], { url: proxy.url }));
-	await server.start();
-	sponsorPort = server.port;
-	const root = await harness.publishRoot({ proxied: await server.serviceMetadata() });
-
-	return({
-		root,
-		events,
-		[Symbol.asyncDispose]: async function() {
-			await proxy[Symbol.asyncDispose]();
-			await server[Symbol.asyncDispose]();
-		}
-	});
-}
-
 test('T36a: a lost answer without the fallback is found by the ledger lookup', async function() {
 	const harness = await makeEnv();
 	const payer = await harness.newFunded();
@@ -1397,8 +1308,6 @@ test('T36d: the ledger lookup gives no false success', async function() {
 	let mode: 'first-only' | 'two-staples' | 'lookup-fails' = 'first-only';
 	let publisher: UserClient | undefined;
 	let lookup: { mockRestore: () => void; } | undefined;
-	/* The hashes the client looked up while the lookup was made to fail */
-	const lookupHashes: string[] = [];
 	const stubErrors: string[] = [];
 	await using stub = await startStub(async function(body, response) {
 		try {
@@ -1426,8 +1335,7 @@ test('T36d: the ledger lookup gives no false success', async function() {
 			} else {
 				/* Published as one staple, but the client cannot read the ledger */
 				await publisher.transmit([first, second]);
-				lookup = vi.spyOn(harness.env.client, 'getVoteStaple').mockImplementation(async function(hash) {
-					lookupHashes.push(String(hash));
+				lookup = vi.spyOn(harness.env.client, 'getVoteStaple').mockImplementation(async function() {
 					throw(new Error('lookup unavailable'));
 				});
 			}
@@ -1449,24 +1357,20 @@ test('T36d: the ledger lookup gives no false success', async function() {
 			return(block.hash.toString());
 		});
 
-		/* Every lookup of a submitted block during the call is counted */
-		const passThrough = stubMode === 'lookup-fails' ? undefined : vi.spyOn(harness.env.client, 'getVoteStaple');
-		lookupHashes.splice(0);
+		/* Every lookup of a submitted block during the call is counted, also the ones the stub makes fail */
 		let error: unknown;
 		let lookups: string[];
 		try {
-			error = await rejectionOf(client.sponsor(blocks));
+			({ value: error, hashes: lookups } = await lookupsDuring(harness, '', async function() {
+				return(await rejectionOf(client.sponsor(blocks)));
+			}));
 		} finally {
-			const passThroughHashes = (passThrough?.mock.calls ?? []).map(function([hash]) {
-				return(String(hash));
-			});
-			lookups = [...passThroughHashes, ...lookupHashes].filter(function(hash) {
-				return(submitted.includes(hash));
-			});
-			passThrough?.mockRestore();
 			lookup?.mockRestore();
 			lookup = undefined;
 		}
+		lookups = lookups.filter(function(hash) {
+			return(submitted.includes(hash));
+		});
 
 		/* first-only: the first block is found, the second not; two staples: both found, they differ; failing lookup: the first read fails */
 		const expectedLookups = { 'first-only': 2, 'two-staples': 2, 'lookup-fails': 1 }[stubMode];
@@ -1478,28 +1382,6 @@ test('T36d: the ledger lookup gives no false success', async function() {
 	}
 }, 60_000);
 
-test('T30c: a shortfall after a typed 503 goes through the same check', async function() {
-	const harness = await makeEnv();
-	harness.env.fees.setAmount(3n);
-	const recipient = newAccount();
-	await using stub = await startStub(async function(_ignore_body, response) {
-		const unavailable = new Errors.Unavailable({ reason: 'busy' }).asErrorResponse('application/json');
-		answer(response, unavailable.statusCode, unavailable.error);
-	});
-	const root = await harness.publishRoot({ stub: stubEntry(`${stub.url}/api/sponsor`) });
-
-	const user = await harness.newFunded(20n);
-	const userClient = harness.clientFor(user);
-	const blocks = await harness.sendBlocks(userClient, recipient, 20n);
-	const selfPay = vi.spyOn(userClient, 'transmit');
-
-	const error = await rejectionOf(new FeeSponsor.Client(userClient, { root }).sponsor(blocks, { fallbackToSelfPay: true }));
-	expect(Errors.Unavailable.isInstance(error)).toBe(true);
-	expect(error).toMatchObject({ reason: 'busy' });
-	expect(selfPay).toHaveBeenCalledTimes(0);
-	expect(await harness.env.client.getPendingBlock(user)).toBeNull();
-}, 60_000);
-
 /* Write a 200 whose body is announced longer than what is sent, then break the connection */
 function breakBody(response: http.ServerResponse): void {
 	response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '1000' });
@@ -1507,22 +1389,6 @@ function breakBody(response: http.ServerResponse): void {
 	setTimeout(function() {
 		response.socket?.destroy();
 	}, 50);
-}
-
-/* The getVoteStaple calls for `hash` made while `run` runs */
-async function lookupsDuring<T>(harness: Harness, hash: string, run: () => Promise<T>): Promise<{ value: T; lookups: number; }> {
-	const spy = vi.spyOn(harness.env.client, 'getVoteStaple');
-	try {
-		const value = await run();
-		return({
-			value,
-			lookups: spy.mock.calls.filter(function([called]) {
-				return(String(called) === hash);
-			}).length
-		});
-	} finally {
-		spy.mockRestore();
-	}
 }
 
 test('T36e: published, then a 200 whose body breaks off: the sponsored result, found by one lookup', async function() {
@@ -1607,24 +1473,10 @@ test('T38: options changed during a request do not change it', async function() 
 	await server.start();
 	const root = await harness.publishRoot({ bank: await server.serviceMetadata() });
 
-	const cases: { start: () => KeetaFeeSponsorAnchorSponsorOptions; change: (options: KeetaFeeSponsorAnchorSponsorOptions) => void; }[] = [
-		{
-			start: function() {
-				return({});
-			},
-			change: function(options) {
-				options.fallbackToSelfPay = true;
-				options.selfPayCheck = false;
-			}
-		},
-		{
-			start: function() {
-				return({ fallbackToSelfPay: true });
-			},
-			change: function(options) {
-				options.selfPayCheck = false;
-			}
-		}
+	/* The options a call starts with, and what is changed in that same object while the call waits */
+	const cases: { start: KeetaFeeSponsorAnchorSponsorOptions; change: KeetaFeeSponsorAnchorSponsorOptions; }[] = [
+		{ start: {}, change: { fallbackToSelfPay: true, selfPayCheck: false }},
+		{ start: { fallbackToSelfPay: true }, change: { selfPayCheck: false }}
 	];
 
 	for (const [index, testCase] of cases.entries()) {
@@ -1636,11 +1488,11 @@ test('T38: options changed during a request do not change it', async function() 
 		const before = await harness.balance(user);
 		const selfPay = vi.spyOn(userClient, 'transmit');
 
-		const options = testCase.start();
+		const options: KeetaFeeSponsorAnchorSponsorOptions = { ...testCase.start };
 		const call = rejectionOf(new FeeSponsor.Client(userClient, { root }).sponsor(blocks, options));
 		try {
 			await within(entered.promise, 30_000, 'the policy to be entered');
-			testCase.change(options);
+			Object.assign(options, testCase.change);
 		} finally {
 			gate.resolve(false);
 		}
